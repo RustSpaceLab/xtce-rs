@@ -239,6 +239,10 @@ enum Command {
         #[arg(long)]
         root: Option<String>,
 
+        /// Report format.
+        #[arg(long, value_enum, default_value = "text")]
+        format: diff::Format,
+
         /// Exit with a non-zero status code when BREAKING changes are detected.
         #[arg(long)]
         fail_on_breaking: bool,
@@ -410,8 +414,17 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             old,
             new,
             root,
+            format,
             fail_on_breaking,
-        } => run_diff(&old, &new, root.as_deref(), fail_on_breaking),
+        } => run_diff(
+            &old,
+            &new,
+            &diff::Options {
+                root: root.as_deref(),
+                format,
+                fail_on_breaking,
+            },
+        ),
         Command::Validate {
             definition,
             root,
@@ -456,19 +469,11 @@ fn run_compile(
 fn run_diff(
     old: &Path,
     new: &Path,
-    root: Option<&str>,
-    fail_on_breaking: bool,
+    options: &diff::Options<'_>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let old_db = load_db(old)?;
     let new_db = load_db(new)?;
-    diff::run(
-        &old_db,
-        &new_db,
-        &diff::Options {
-            root,
-            fail_on_breaking,
-        },
-    )
+    diff::run(&old_db, &new_db, options)
 }
 
 fn run_validate(
