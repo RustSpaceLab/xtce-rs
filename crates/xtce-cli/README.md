@@ -48,6 +48,8 @@ $ xtce validate ecss_pus.xml --json > metadata.json
 
 # 8. Compare two XTCE definitions and classify changes (BREAKING, WARNING, COMPATIBLE)
 $ xtce diff mission_v1.xml mission_v2.xml --fail-on-breaking
+$ xtce diff mission_v1.xml mission_v2.xml --format markdown
+$ xtce diff mission_v1.xml mission_v2.xml --format json
 
 # 9. Simulate a deterministic CCSDS / ECSS PUS-C telemetry stream (with fault injection)
 $ xtce sim --scenario voltage-drop --packets 20 --seed 42 -o fault_pass.bin

@@ -42,6 +42,7 @@ impl Severity {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Finding {
     pub severity: Severity,
+    pub category: &'static str,
     pub subject: String,
     pub detail: String,
 }
@@ -70,6 +71,13 @@ impl DiffReport {
         self.findings
             .iter()
             .filter(|f| f.severity == Severity::Warning)
+            .count()
+    }
+
+    fn compatible_count(&self) -> usize {
+        self.findings
+            .iter()
+            .filter(|f| f.severity == Severity::Compatible)
             .count()
     }
 }
@@ -107,6 +115,7 @@ fn compare_parameters(old_db: &XtceDb, new_db: &XtceDb, report: &mut DiffReport)
             push_finding(
                 &mut report.findings,
                 Severity::Breaking,
+                "Parameter",
                 name,
                 "parameter removed from definition",
             );
@@ -118,6 +127,7 @@ fn compare_parameters(old_db: &XtceDb, new_db: &XtceDb, report: &mut DiffReport)
             push_finding(
                 &mut report.findings,
                 Severity::Compatible,
+                "Parameter",
                 name,
                 "parameter added to definition",
             );
@@ -145,6 +155,7 @@ fn diff_parameter_pair(
     if old_sig != new_sig {
         findings.push(Finding {
             severity: Severity::Breaking,
+            category: "Parameter",
             subject: name.to_owned(),
             detail: format!("type changed: {old_sig} -> {new_sig}"),
         });
@@ -195,9 +206,16 @@ fn diff_enumerations(
     }
 }
 
-fn push_finding(findings: &mut Vec<Finding>, severity: Severity, subject: &str, detail: &str) {
+fn push_finding(
+    findings: &mut Vec<Finding>,
+    severity: Severity,
+    category: &'static str,
+    subject: &str,
+    detail: &str,
+) {
     findings.push(Finding {
         severity,
+        category,
         subject: subject.to_owned(),
         detail: detail.to_owned(),
     });
@@ -206,6 +224,7 @@ fn push_finding(findings: &mut Vec<Finding>, severity: Severity, subject: &str, 
 fn push_enum_removed(findings: &mut Vec<Finding>, param_name: &str, label: &str) {
     findings.push(Finding {
         severity: Severity::Breaking,
+        category: "Enumeration",
         subject: param_name.to_owned(),
         detail: format!("enum value removed: {label}"),
     });
@@ -220,6 +239,7 @@ fn push_enum_revalued(
 ) {
     findings.push(Finding {
         severity: Severity::Breaking,
+        category: "Enumeration",
         subject: param_name.to_owned(),
         detail: format!("enum {label} value changed: {old_val} -> {new_val}"),
     });
@@ -228,6 +248,7 @@ fn push_enum_revalued(
 fn push_enum_added(findings: &mut Vec<Finding>, param_name: &str, label: &str) {
     findings.push(Finding {
         severity: Severity::Warning,
+        category: "Enumeration",
         subject: param_name.to_owned(),
         detail: format!("enum value added: {label}"),
     });
@@ -305,6 +326,7 @@ fn diff_plans(old_plan: &Plan, new_plan: &Plan, report: &mut DiffReport) {
             push_finding(
                 &mut report.findings,
                 Severity::Breaking,
+                "Container",
                 name,
                 "container removed from definition",
             );
@@ -316,6 +338,7 @@ fn diff_plans(old_plan: &Plan, new_plan: &Plan, report: &mut DiffReport) {
             push_finding(
                 &mut report.findings,
                 Severity::Compatible,
+                "Container",
                 name,
                 "container added to definition",
             );
@@ -363,6 +386,7 @@ fn diff_container_pair(
 fn push_field_removed(findings: &mut Vec<Finding>, container: &str, field: &str) {
     findings.push(Finding {
         severity: Severity::Breaking,
+        category: "Field",
         subject: container.to_owned(),
         detail: format!("field {field} removed from container"),
     });
@@ -377,6 +401,7 @@ fn push_offset_changed(
 ) {
     findings.push(Finding {
         severity: Severity::Breaking,
+        category: "Field",
         subject: container.to_owned(),
         detail: format!(
             "field {field} bit offset changed: {} -> {}",
@@ -395,6 +420,7 @@ fn push_width_changed(
 ) {
     findings.push(Finding {
         severity: Severity::Breaking,
+        category: "Field",
         subject: container.to_owned(),
         detail: format!(
             "field {field} bit width changed: {} -> {}",
@@ -412,6 +438,7 @@ fn push_field_added(
 ) {
     findings.push(Finding {
         severity: Severity::Warning,
+        category: "Field",
         subject: container.to_owned(),
         detail: format!(
             "field {field} added to container at bit {}",
@@ -420,9 +447,21 @@ fn push_field_added(
     });
 }
 
+/// Output format for the semantic diff report.
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum Format {
+    /// Human-readable terminal report.
+    Text,
+    /// GitHub-flavored Markdown table.
+    Markdown,
+    /// Structured JSON report.
+    Json,
+}
+
 /// CLI options for `xtce diff`.
 pub struct Options<'a> {
     pub root: Option<&'a str>,
+    pub format: Format,
     pub fail_on_breaking: bool,
 }
 
@@ -438,7 +477,11 @@ pub fn run(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let report = compare(old_db, new_db, opts.root);
     let mut stdout = std::io::stdout().lock();
-    write_text_report(&mut stdout, &report)?;
+    match opts.format {
+        Format::Text => write_text_report(&mut stdout, &report)?,
+        Format::Markdown => write_markdown_report(&mut stdout, &report)?,
+        Format::Json => write_json_report(&mut stdout, &report)?,
+    }
     if opts.fail_on_breaking && report.breaking_count() > 0 {
         return Err(format!(
             "detected {} breaking change(s) between definitions",
@@ -467,6 +510,81 @@ pub fn write_text_report(out: &mut impl Write, report: &DiffReport) -> std::io::
         report.breaking_count(),
         report.warning_count()
     )
+}
+
+fn write_markdown_report(out: &mut impl Write, report: &DiffReport) -> std::io::Result<()> {
+    writeln!(out, "## XTCE diff\n")?;
+    writeln!(
+        out,
+        "**{} BREAKING, {} WARNING, {} COMPATIBLE**\n",
+        report.breaking_count(),
+        report.warning_count(),
+        report.compatible_count()
+    )?;
+    writeln!(out, "| Severity | Category | Item | Details |")?;
+    writeln!(out, "| --- | --- | --- | --- |")?;
+    for finding in &report.findings {
+        writeln!(
+            out,
+            "| {} | {} | {} | {} |",
+            finding.severity.label(),
+            finding.category,
+            markdown_cell(&finding.subject),
+            markdown_cell(&finding.detail)
+        )?;
+    }
+    Ok(())
+}
+
+fn markdown_cell(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '\r' | '\n' => escaped.push(' '),
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '\\' | '|' | '`' | '*' | '_' | '[' | ']' | '~' => {
+                escaped.push('\\');
+                escaped.push(c);
+            }
+            _ => escaped.push(c),
+        }
+    }
+    escaped
+}
+
+fn write_json_report(
+    out: &mut impl Write,
+    report: &DiffReport,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::json;
+
+    let findings: Vec<_> = report
+        .findings
+        .iter()
+        .map(|finding| {
+            json!({
+                "severity": finding.severity.label(),
+                "category": finding.category,
+                "item": finding.subject,
+                "details": finding.detail,
+            })
+        })
+        .collect();
+    let value = json!({
+        "summary": {
+            "breaking": report.breaking_count(),
+            "warning": report.warning_count(),
+            "compatible": report.compatible_count(),
+            "unchanged_parameters": report.unchanged_parameters,
+            "unchanged_containers": report.unchanged_containers,
+        },
+        "findings": findings,
+    });
+    serde_json::to_writer_pretty(&mut *out, &value)?;
+    writeln!(out)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -542,6 +660,66 @@ mod tests {
     </xtce:ContainerSet>
   </xtce:TelemetryMetaData>
 </xtce:SpaceSystem>"#;
+
+    #[test]
+    fn markdown_report_counts_findings_and_escapes_table_cells() {
+        let report = super::DiffReport {
+            findings: vec![
+                super::Finding {
+                    severity: Severity::Breaking,
+                    category: "Parameter",
+                    subject: "power|status".to_owned(),
+                    detail: "old\\value\n<script>".to_owned(),
+                },
+                super::Finding {
+                    severity: Severity::Warning,
+                    category: "Field",
+                    subject: "Packet".to_owned(),
+                    detail: "field added".to_owned(),
+                },
+                super::Finding {
+                    severity: Severity::Compatible,
+                    category: "Container",
+                    subject: "New".to_owned(),
+                    detail: "container added".to_owned(),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut output = Vec::new();
+        super::write_markdown_report(&mut output, &report).expect("write Markdown");
+        assert_eq!(
+            String::from_utf8(output).expect("UTF-8 Markdown"),
+            concat!(
+                "## XTCE diff\n\n",
+                "**1 BREAKING, 1 WARNING, 1 COMPATIBLE**\n\n",
+                "| Severity | Category | Item | Details |\n",
+                "| --- | --- | --- | --- |\n",
+                "| BREAKING | Parameter | power\\|status | old\\\\value &lt;script&gt; |\n",
+                "| WARNING | Field | Packet | field added |\n",
+                "| COMPATIBLE | Container | New | container added |\n"
+            )
+        );
+    }
+
+    #[test]
+    fn json_report_preserves_finding_text_and_counts() {
+        let old = XtceDb::from_xml(V1_XML).expect("v1 loads");
+        let new = XtceDb::from_xml(V2_XML).expect("v2 loads");
+        let report = compare(&old, &new, None);
+
+        let mut output = Vec::new();
+        super::write_json_report(&mut output, &report).expect("write JSON");
+        let value: serde_json::Value = serde_json::from_slice(&output).expect("valid JSON");
+        assert_eq!(value["summary"]["breaking"], report.breaking_count());
+        assert_eq!(value["summary"]["warning"], report.warning_count());
+        assert_eq!(value["summary"]["compatible"], 0);
+        assert_eq!(value["findings"][0]["severity"], "BREAKING");
+        assert_eq!(value["findings"][0]["category"], "Parameter");
+        assert_eq!(value["findings"][0]["item"], report.findings[0].subject);
+        assert_eq!(value["findings"][0]["details"], report.findings[0].detail);
+    }
 
     #[test]
     fn identical_definitions_report_zero_findings() {

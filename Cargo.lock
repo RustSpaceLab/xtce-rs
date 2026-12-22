@@ -928,6 +928,7 @@ name = "xtce-cli"
 version = "0.2.1"
 dependencies = [
  "clap",
+ "serde_json",
  "xtce-codegen",
  "xtce-decode",
  "xtce-model",
