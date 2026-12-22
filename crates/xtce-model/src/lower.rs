@@ -23,10 +23,11 @@ use crate::error::{RefKind, XtceError};
 use crate::ids::{ContainerId, MetaCommandId, ParamId, SpaceSystemId, Span, TypeId};
 use crate::intern::{FxHashMap, Interner, NameId};
 use crate::types::{
-    AggregateMember, ArrayDimension, BinaryEncoding, ByteOrder, Calibrator, Charset,
+    AggregateMember, AlarmRanges, ArrayDimension, BinaryEncoding, ByteOrder, Calibrator, Charset,
     ContextCalibrator, DataEncoding, DiscreteLookup, Enumeration, EnumerationList, FloatCoding,
-    FloatEncoding, IntegerCoding, IntegerEncoding, LinearAdjustment, Parameter, ParameterType,
-    PolynomialTerm, SizeSpec, Spline, SplinePoint, StringDelimiter, StringEncoding, TypeKind,
+    FloatEncoding, IntegerCoding, IntegerEncoding, LinearAdjustment, NumericRange, Parameter,
+    ParameterType, PolynomialTerm, SizeSpec, Spline, SplinePoint, StringDelimiter, StringEncoding,
+    TypeKind, ValidRangeSet,
 };
 use crate::xml::{AttrKey, Dom, Element, Tag};
 
@@ -725,6 +726,9 @@ impl<'d> Lowering<'d> {
             }
         };
 
+        let valid_range = lower_valid_range_set(element);
+        let default_alarm = lower_default_alarm(element);
+
         Ok(ParameterType {
             name: name_id,
             qualified_name: pending.qualified_name,
@@ -732,6 +736,8 @@ impl<'d> Lowering<'d> {
             units,
             kind,
             encoding,
+            valid_range,
+            default_alarm,
         })
     }
 
@@ -2410,4 +2416,76 @@ fn check_acyclic(containers: &[Container], interner: &Interner) -> Result<(), Xt
         }
     }
     Ok(())
+}
+
+fn lower_numeric_range(element: Element<'_>) -> Option<NumericRange> {
+    let range = NumericRange {
+        min_inclusive: element
+            .attr(AttrKey::MinInclusive)
+            .and_then(|s| s.trim().parse::<f64>().ok()),
+        max_inclusive: element
+            .attr(AttrKey::MaxInclusive)
+            .and_then(|s| s.trim().parse::<f64>().ok()),
+        min_exclusive: element
+            .attr(AttrKey::MinExclusive)
+            .and_then(|s| s.trim().parse::<f64>().ok()),
+        max_exclusive: element
+            .attr(AttrKey::MaxExclusive)
+            .and_then(|s| s.trim().parse::<f64>().ok()),
+    };
+    if range.is_unbounded() {
+        None
+    } else {
+        Some(range)
+    }
+}
+
+fn lower_valid_range_set(type_element: Element<'_>) -> Option<ValidRangeSet> {
+    let set = type_element.child(Tag::ValidRangeSet)?;
+    let applies_to_calibrated = set
+        .attr(AttrKey::ValidRangeAppliesToCalibrated)
+        .is_none_or(|val| !val.eq_ignore_ascii_case("false") && val != "0");
+    let mut ranges = Vec::new();
+    for child in set.children() {
+        if child.tag() == Tag::ValidRange {
+            if let Some(range) = lower_numeric_range(child) {
+                ranges.push(range);
+            }
+        }
+    }
+    if ranges.is_empty() {
+        None
+    } else {
+        Some(ValidRangeSet {
+            applies_to_calibrated,
+            ranges,
+        })
+    }
+}
+
+fn lower_default_alarm(type_element: Element<'_>) -> Option<AlarmRanges> {
+    let alarm = type_element.child(Tag::DefaultAlarm)?;
+    let static_ranges = alarm.child(Tag::StaticAlarmRanges)?;
+    let ranges = AlarmRanges {
+        watch: static_ranges
+            .child(Tag::WatchRange)
+            .and_then(lower_numeric_range),
+        warning: static_ranges
+            .child(Tag::WarningRange)
+            .and_then(lower_numeric_range),
+        distress: static_ranges
+            .child(Tag::DistressRange)
+            .and_then(lower_numeric_range),
+        critical: static_ranges
+            .child(Tag::CriticalRange)
+            .and_then(lower_numeric_range),
+        severe: static_ranges
+            .child(Tag::SevereRange)
+            .and_then(lower_numeric_range),
+    };
+    if ranges.is_empty() {
+        None
+    } else {
+        Some(ranges)
+    }
 }
