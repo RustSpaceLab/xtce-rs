@@ -63,8 +63,9 @@ pub use error::{RefKind, XtceError};
 pub use ids::{ContainerId, MetaCommandId, ParamId, SpaceSystemId, Span, TypeId};
 pub use intern::{Interner, NameId};
 pub use types::{
-    AggregateMember, ArrayDimension, BinaryEncoding, ByteOrder, Calibrator, Charset,
-    ContextCalibrator, DataEncoding, DiscreteLookup, Enumeration, EnumerationList, FloatCoding,
-    FloatEncoding, IntegerCoding, IntegerEncoding, LinearAdjustment, Parameter, ParameterType,
-    PolynomialTerm, SizeSpec, Spline, SplinePoint, StringDelimiter, StringEncoding, TypeKind,
+    AggregateMember, AlarmLevel, AlarmRanges, ArrayDimension, BinaryEncoding, ByteOrder,
+    Calibrator, Charset, ContextCalibrator, DataEncoding, DiscreteLookup, Enumeration,
+    EnumerationList, FloatCoding, FloatEncoding, IntegerCoding, IntegerEncoding, LinearAdjustment,
+    NumericRange, Parameter, ParameterType, PolynomialTerm, SizeSpec, Spline, SplinePoint,
+    StringDelimiter, StringEncoding, TypeKind, ValidRangeSet,
 };
