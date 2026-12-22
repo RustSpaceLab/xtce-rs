@@ -13,6 +13,8 @@
 //!   `<Parameter>`, `<*ParameterType>`, `<SequenceContainer>`, or `<MetaCommand>` is defined.
 //! - `textDocument/documentSymbol`: populates the IDE outline tree with all containers,
 //!   parameters, and telecommands.
+//! - `textDocument/completion`: offers context-aware autocomplete for `parameterTypeRef`,
+//!   `argumentTypeRef`, `containerRef`, `parameterRef`, and `argumentRef` attributes.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -30,17 +32,22 @@ const MAX_LSP_BODY_BYTES: usize = 32 * 1024 * 1024;
 struct CachedDocument {
     text: String,
     line_starts: Vec<usize>,
+    db: Option<XtceDb>,
 }
 
 impl CachedDocument {
-    fn new(text: String) -> Self {
+    fn new(text: String, db: Option<XtceDb>) -> Self {
         let mut line_starts = vec![0];
         for (idx, b) in text.bytes().enumerate() {
             if b == b'\n' {
                 line_starts.push(idx + 1);
             }
         }
-        Self { text, line_starts }
+        Self {
+            text,
+            line_starts,
+            db,
+        }
     }
 
     fn line_slice(&self, line: usize) -> Option<&str> {
@@ -105,7 +112,7 @@ impl LspServer {
         match method.as_str() {
             "initialize" => {
                 if let Some(id) = id_raw {
-                    let result = r#"{"capabilities":{"textDocumentSync":1,"hoverProvider":true,"definitionProvider":true,"documentSymbolProvider":true},"serverInfo":{"name":"xtce-lsp","version":"0.2.2"}}"#;
+                    let result = r#"{"capabilities":{"textDocumentSync":1,"hoverProvider":true,"definitionProvider":true,"documentSymbolProvider":true,"completionProvider":{"triggerCharacters":["\"","="]}},"serverInfo":{"name":"xtce-lsp","version":"0.2.2"}}"#;
                     write_rpc_result(out, &id, result)?;
                 }
             }
@@ -120,8 +127,13 @@ impl LspServer {
             "textDocument/didOpen" | "textDocument/didChange" => {
                 if let Some(uri) = extract_json_str(body, "uri") {
                     if let Some(text) = extract_json_str(body, "text") {
-                        let diag_json = build_diagnostics_notification(&uri, &text);
-                        self.documents.insert(uri, CachedDocument::new(text));
+                        let parsed = XtceDb::from_xml(&text);
+                        let diag_json = build_diagnostics_notification(&uri, &text, &parsed);
+                        let db = match parsed {
+                            Ok(db) => Some(db),
+                            Err(_) => self.documents.get_mut(&uri).and_then(|prev| prev.db.take()),
+                        };
+                        self.documents.insert(uri, CachedDocument::new(text, db));
                         write_lsp_frame(out, &diag_json)?;
                     }
                 }
@@ -141,6 +153,12 @@ impl LspServer {
             "textDocument/documentSymbol" => {
                 if let Some(id) = id_raw {
                     let resp = self.handle_document_symbols(body);
+                    write_rpc_result(out, &id, &resp)?;
+                }
+            }
+            "textDocument/completion" => {
+                if let Some(id) = id_raw {
+                    let resp = self.handle_completion(body);
                     write_rpc_result(out, &id, &resp)?;
                 }
             }
@@ -169,10 +187,10 @@ impl LspServer {
         let Some(token) = word_in_line_utf16(line_str, character) else {
             return "null".to_owned();
         };
-        let Ok(db) = XtceDb::from_xml(&doc.text) else {
+        let Some(db) = doc.db.as_ref() else {
             return "null".to_owned();
         };
-        let Some(markdown) = build_hover_markdown(&db, token) else {
+        let Some(markdown) = build_hover_markdown(db, token) else {
             return "null".to_owned();
         };
 
@@ -216,7 +234,7 @@ impl LspServer {
         let Some(doc) = self.documents.get(&uri) else {
             return "[]".to_owned();
         };
-        let Ok(db) = XtceDb::from_xml(&doc.text) else {
+        let Some(db) = doc.db.as_ref() else {
             return "[]".to_owned();
         };
 
@@ -243,6 +261,162 @@ impl LspServer {
         out.push(']');
         out
     }
+
+    fn handle_completion(&self, body: &str) -> String {
+        let Some(uri) = extract_json_str(body, "uri") else {
+            return "[]".to_owned();
+        };
+        let Some(doc) = self.documents.get(&uri) else {
+            return "[]".to_owned();
+        };
+        let Some(db) = doc.db.as_ref() else {
+            return "[]".to_owned();
+        };
+        let line = extract_json_usize(body, "line").unwrap_or(0);
+        let character = extract_json_usize(body, "character").unwrap_or(0);
+        let Some(line_str) = doc.line_slice(line) else {
+            return "[]".to_owned();
+        };
+
+        let byte_col = utf16_col_to_byte_offset(line_str, character);
+        let line_prefix = line_str.get(..byte_col).unwrap_or(line_str);
+        let (context, partial) = detect_completion_context(line_prefix);
+
+        let mut out = String::with_capacity(2048);
+        out.push('[');
+        let mut first = true;
+
+        match context {
+            CompletionContext::ParameterTypes => {
+                append_type_completions(db, partial, &mut out, &mut first);
+            }
+            CompletionContext::Containers => {
+                append_container_completions(db, partial, &mut out, &mut first);
+            }
+            CompletionContext::Parameters => {
+                append_parameter_completions(db, partial, &mut out, &mut first);
+            }
+            CompletionContext::All => {
+                append_parameter_completions(db, partial, &mut out, &mut first);
+                append_container_completions(db, partial, &mut out, &mut first);
+                append_type_completions(db, partial, &mut out, &mut first);
+            }
+        }
+
+        out.push(']');
+        out
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompletionContext {
+    ParameterTypes,
+    Containers,
+    Parameters,
+    All,
+}
+
+fn detect_completion_context(line_prefix: &str) -> (CompletionContext, &str) {
+    let word_start = line_prefix
+        .bytes()
+        .rposition(|b| !is_ident_byte(b))
+        .map_or(0, |pos| pos + 1);
+    let partial = line_prefix.get(word_start..).unwrap_or("");
+    let before_word = line_prefix.get(..word_start).unwrap_or("");
+
+    let after_attr = before_word
+        .strip_suffix('"')
+        .or_else(|| before_word.strip_suffix('\''))
+        .unwrap_or(before_word)
+        .trim_end();
+
+    let Some(before_eq) = after_attr.strip_suffix('=') else {
+        return (CompletionContext::All, partial);
+    };
+    let attr_prefix = before_eq.trim_end();
+
+    if ends_with_attr(attr_prefix, "parameterTypeRef")
+        || ends_with_attr(attr_prefix, "argumentTypeRef")
+    {
+        (CompletionContext::ParameterTypes, partial)
+    } else if ends_with_attr(attr_prefix, "containerRef") {
+        (CompletionContext::Containers, partial)
+    } else if ends_with_attr(attr_prefix, "parameterRef")
+        || ends_with_attr(attr_prefix, "argumentRef")
+    {
+        (CompletionContext::Parameters, partial)
+    } else {
+        (CompletionContext::All, partial)
+    }
+}
+
+fn ends_with_attr(prefix: &str, attr_name: &str) -> bool {
+    prefix.strip_suffix(attr_name).is_some_and(|head| {
+        head.as_bytes()
+            .last()
+            .is_none_or(|&prev| !is_ident_byte(prev))
+    })
+}
+
+fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
+    haystack
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn append_type_completions(db: &XtceDb, partial: &str, out: &mut String, first: &mut bool) {
+    for ty in db.types() {
+        let name = db.name(ty.name);
+        if starts_with_ignore_ascii_case(name, partial) {
+            append_completion_item_json(out, first, name, 7, ty.kind.label());
+        }
+    }
+}
+
+fn append_container_completions(db: &XtceDb, partial: &str, out: &mut String, first: &mut bool) {
+    for container in db.containers() {
+        let name = db.name(container.name);
+        if starts_with_ignore_ascii_case(name, partial) {
+            let detail = if container.is_abstract {
+                "abstract SequenceContainer"
+            } else if container.is_command {
+                "CommandContainer"
+            } else {
+                "SequenceContainer"
+            };
+            append_completion_item_json(out, first, name, 23, detail);
+        }
+    }
+}
+
+fn append_parameter_completions(db: &XtceDb, partial: &str, out: &mut String, first: &mut bool) {
+    for param in db.parameters() {
+        let name = db.name(param.name);
+        if starts_with_ignore_ascii_case(name, partial) {
+            let detail = db
+                .parameter_type(param.type_id)
+                .map_or("Parameter", |ty| db.name(ty.name));
+            append_completion_item_json(out, first, name, 8, detail);
+        }
+    }
+}
+
+fn append_completion_item_json(
+    out: &mut String,
+    first: &mut bool,
+    label: &str,
+    kind: u8,
+    detail: &str,
+) {
+    if !*first {
+        out.push(',');
+    }
+    *first = false;
+    out.push_str(r#"{"label":""#);
+    escape_json_into(label, out);
+    let _ = write!(out, r#"","kind":{kind},"detail":""#);
+    escape_json_into(detail, out);
+    out.push_str(r#""}"#);
 }
 
 fn append_symbol_json(
@@ -359,7 +533,11 @@ fn append_type_details(db: &XtceDb, ty: &xtce_model::ParameterType, md: &mut Str
     }
 }
 
-fn build_diagnostics_notification(uri: &str, xml_text: &str) -> String {
+fn build_diagnostics_notification(
+    uri: &str,
+    xml_text: &str,
+    parsed: &Result<XtceDb, xtce_model::XtceError>,
+) -> String {
     let mut out = String::with_capacity(1024);
     out.push_str(
         r#"{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":""#,
@@ -367,9 +545,9 @@ fn build_diagnostics_notification(uri: &str, xml_text: &str) -> String {
     escape_json_into(uri, &mut out);
     out.push_str(r#"","diagnostics":["#);
 
-    match XtceDb::from_xml(xml_text) {
+    match parsed {
         Ok(db) => {
-            let report = validate::validate_db(&db, None);
+            let report = validate::validate_db(db, None);
             for (idx, diag) in report.diagnostics.iter().enumerate() {
                 if idx > 0 {
                     out.push(',');
@@ -430,6 +608,18 @@ pub fn find_xml_definition_line(xml_text: &str, symbol: &str) -> Option<(usize, 
         }
     }
     None
+}
+
+fn utf16_col_to_byte_offset(target_line: &str, character_utf16: usize) -> usize {
+    let mut utf16_col = 0usize;
+    for (byte_idx, ch) in target_line.char_indices() {
+        let ch_utf16_len = ch.len_utf16();
+        if utf16_col + ch_utf16_len > character_utf16 {
+            return byte_idx;
+        }
+        utf16_col += ch_utf16_len;
+    }
+    target_line.len()
 }
 
 fn word_in_line_utf16(target_line: &str, character_utf16: usize) -> Option<&str> {
@@ -647,8 +837,119 @@ mod tests {
 
         let out_str = String::from_utf8(output).expect("utf8");
         assert!(out_str.contains(r#""name":"xtce-lsp""#));
+        assert!(out_str.contains(r#""completionProvider":{"triggerCharacters":["\"","="]}"#));
         assert!(out_str.contains(r#""method":"textDocument/publishDiagnostics""#));
         assert!(out_str.contains("Parameter `VBUS`"));
+    }
+
+    #[test]
+    fn lsp_server_handles_text_document_completion_for_types_containers_and_parameters() {
+        let xml = concat!(
+            "<SpaceSystem name=\"Sat\">\n",
+            "  <TelemetryMetaData>\n",
+            "    <ParameterTypeSet>\n",
+            "      <IntegerParameterType name=\"U16Type\"><IntegerDataEncoding sizeInBits=\"16\" encoding=\"unsigned\"/></IntegerParameterType>\n",
+            "      <FloatParameterType name=\"F32Type\"><FloatDataEncoding sizeInBits=\"32\"/></FloatParameterType>\n",
+            "    </ParameterTypeSet>\n",
+            "    <ParameterSet>\n",
+            "      <Parameter name=\"VBUS\" parameterTypeRef=\"U16Type\"/>\n",
+            "      <Parameter name=\"TEMP\" parameterTypeRef=\"F32Type\"/>\n",
+            "    </ParameterSet>\n",
+            "    <ContainerSet>\n",
+            "      <SequenceContainer name=\"CCSDSPacket\">\n",
+            "        <EntryList><ParameterRefEntry parameterRef=\"VBUS\"/></EntryList>\n",
+            "      </SequenceContainer>\n",
+            "      <SequenceContainer name=\"TM_Housekeeping\">\n",
+            "        <BaseContainer containerRef=\"CCSDSPacket\"/>\n",
+            "        <EntryList><ParameterRefEntry parameterRef=\"TEMP\"/></EntryList>\n",
+            "      </SequenceContainer>\n",
+            "    </ContainerSet>\n",
+            "  </TelemetryMetaData>\n",
+            "</SpaceSystem>\n",
+        );
+
+        let lines: Vec<&str> = xml.lines().collect();
+        // Line 7: `      <Parameter name="VBUS" parameterTypeRef="U16Type"/>`
+        let type_ref_line = 7;
+        let type_ref_col = lines[type_ref_line]
+            .find(r#"parameterTypeRef="U"#)
+            .expect("parameterTypeRef")
+            + r#"parameterTypeRef="U"#.len();
+
+        // Line 15: `        <BaseContainer containerRef="CCSDSPacket"/>`
+        let container_ref_line = 15;
+        let container_ref_col = lines[container_ref_line]
+            .find(r#"containerRef="CCS"#)
+            .expect("containerRef")
+            + r#"containerRef="CCS"#.len();
+
+        // Line 12: `        <EntryList><ParameterRefEntry parameterRef="VBUS"/></EntryList>`
+        let param_ref_line = 12;
+        let param_ref_col = lines[param_ref_line]
+            .find(r#"parameterRef=""#)
+            .expect("parameterRef")
+            + r#"parameterRef=""#.len();
+
+        let mut xml_escaped = String::new();
+        super::escape_json_into(xml, &mut xml_escaped);
+
+        let mut input = String::new();
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        ));
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///sat.xml","text":"{xml_escaped}"}}}}}}"#
+        )));
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{{"textDocument":{{"uri":"file:///sat.xml"}},"position":{{"line":{type_ref_line},"character":{type_ref_col}}}}}}}"#
+        )));
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/completion","params":{{"textDocument":{{"uri":"file:///sat.xml"}},"position":{{"line":{container_ref_line},"character":{container_ref_col}}}}}}}"#
+        )));
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"textDocument/completion","params":{{"textDocument":{{"uri":"file:///sat.xml"}},"position":{{"line":{param_ref_line},"character":{param_ref_col}}}}}}}"#
+        )));
+        input.push_str(&frame(r#"{"jsonrpc":"2.0","id":5,"method":"shutdown"}"#));
+        input.push_str(&frame(r#"{"jsonrpc":"2.0","method":"exit"}"#));
+
+        let mut reader = Cursor::new(input.into_bytes());
+        let mut output = Vec::new();
+        let mut server = LspServer::default();
+        server.serve(&mut reader, &mut output).expect("LSP session");
+
+        let out_str = String::from_utf8(output).expect("utf8");
+
+        // Response id=2: parameterTypeRef="U -> only U16Type (kind 7 / Class)
+        let resp2_start = out_str.find(r#""id":2,"result":"#).expect("id 2 response");
+        let resp2_end = out_str[resp2_start..]
+            .find("Content-Length:")
+            .map_or(out_str.len(), |off| resp2_start + off);
+        let resp2 = &out_str[resp2_start..resp2_end];
+        assert!(resp2.contains(r#"{"label":"U16Type","kind":7,"detail":"integer"}"#));
+        assert!(!resp2.contains("F32Type"));
+        assert!(!resp2.contains("CCSDSPacket"));
+
+        // Response id=3: containerRef="CCS -> only CCSDSPacket (kind 23 / Struct)
+        let resp3_start = out_str.find(r#""id":3,"result":"#).expect("id 3 response");
+        let resp3_end = out_str[resp3_start..]
+            .find("Content-Length:")
+            .map_or(out_str.len(), |off| resp3_start + off);
+        let resp3 = &out_str[resp3_start..resp3_end];
+        assert!(
+            resp3.contains(r#"{"label":"CCSDSPacket","kind":23,"detail":"SequenceContainer"}"#)
+        );
+        assert!(!resp3.contains("TM_Housekeeping"));
+        assert!(!resp3.contains("U16Type"));
+
+        // Response id=4: parameterRef=" -> all parameters (kind 8 / Field)
+        let resp4_start = out_str.find(r#""id":4,"result":"#).expect("id 4 response");
+        let resp4_end = out_str[resp4_start..]
+            .find("Content-Length:")
+            .map_or(out_str.len(), |off| resp4_start + off);
+        let resp4 = &out_str[resp4_start..resp4_end];
+        assert!(resp4.contains(r#"{"label":"VBUS","kind":8,"detail":"U16Type"}"#));
+        assert!(resp4.contains(r#"{"label":"TEMP","kind":8,"detail":"F32Type"}"#));
+        assert!(!resp4.contains("CCSDSPacket"));
     }
 
     #[test]
@@ -660,5 +961,46 @@ mod tests {
         assert!(super::word_in_line_utf16(line, 21).is_none());
         assert!(super::word_in_line_utf16("", 0).is_none());
         assert!(super::word_in_line_utf16(line, 999).is_none());
+    }
+
+    #[test]
+    fn detect_completion_context_handles_attributes_utf16_and_fallback() {
+        use super::{CompletionContext, detect_completion_context, utf16_col_to_byte_offset};
+
+        assert_eq!(
+            detect_completion_context(r#"<Parameter name="A" parameterTypeRef="U16"#),
+            (CompletionContext::ParameterTypes, "U16")
+        );
+        assert_eq!(
+            detect_completion_context(r#"<Argument name="A" argumentTypeRef="#),
+            (CompletionContext::ParameterTypes, "")
+        );
+        assert_eq!(
+            detect_completion_context(r#"<BaseContainer containerRef="CCS"#),
+            (CompletionContext::Containers, "CCS")
+        );
+        assert_eq!(
+            detect_completion_context(r#"<ParameterRefEntry parameterRef="OBC_"#),
+            (CompletionContext::Parameters, "OBC_")
+        );
+        assert_eq!(
+            detect_completion_context(r#"<ArgumentRefEntry argumentRef="CMD"#),
+            (CompletionContext::Parameters, "CMD")
+        );
+        assert_eq!(
+            detect_completion_context(r#"<Parameter name="VBUS" parameterTypeRef="U16" TM_"#),
+            (CompletionContext::All, "TM_")
+        );
+
+        let line = r#"<!-- 🛰️ --> <BaseContainer containerRef="CCSDS"/>"#;
+        // Prefix up to `CCS` is 44 UTF-16 code units (`🛰️` is 3 UTF-16 units).
+        let expected_prefix = r#"<!-- 🛰️ --> <BaseContainer containerRef="CCS"#;
+        let utf16_len: usize = expected_prefix.chars().map(char::len_utf16).sum();
+        let byte_off = utf16_col_to_byte_offset(line, utf16_len);
+        assert_eq!(&line[..byte_off], expected_prefix);
+        assert_eq!(
+            detect_completion_context(&line[..byte_off]),
+            (CompletionContext::Containers, "CCS")
+        );
     }
 }
