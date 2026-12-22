@@ -73,3 +73,4 @@ pub use ccsds::{FramingError, PacketIter, PacketReadError, PacketReader, SpacePa
 pub use decoder::Decoder;
 pub use error::DecodeError;
 pub use value::{DecodedPacket, EngValue, ParameterValue, RawValue};
+pub use xtce_model::AlarmLevel;

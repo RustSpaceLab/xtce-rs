@@ -184,6 +184,15 @@ symbols! {
         RepeatEntry => "RepeatEntry",
         Count => "Count",
         IncludeCondition => "IncludeCondition",
+        ValidRangeSet => "ValidRangeSet",
+        ValidRange => "ValidRange",
+        DefaultAlarm => "DefaultAlarm",
+        StaticAlarmRanges => "StaticAlarmRanges",
+        WatchRange => "WatchRange",
+        WarningRange => "WarningRange",
+        DistressRange => "DistressRange",
+        CriticalRange => "CriticalRange",
+        SevereRange => "SevereRange",
         ServiceSet => "ServiceSet",
         MessageSet => "MessageSet",
         StreamSet => "StreamSet",
@@ -253,6 +262,11 @@ symbols! {
         ReferenceLocation => "referenceLocation",
         ZeroStringValue => "zeroStringValue",
         OneStringValue => "oneStringValue",
+        MinInclusive => "minInclusive",
+        MaxInclusive => "maxInclusive",
+        MinExclusive => "minExclusive",
+        MaxExclusive => "maxExclusive",
+        ValidRangeAppliesToCalibrated => "validRangeAppliesToCalibrated",
     }
 }
 

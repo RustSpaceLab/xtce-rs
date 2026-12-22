@@ -18,6 +18,10 @@ pub struct ParameterType {
     pub kind: TypeKind,
     /// How the value is laid out in the packet.
     pub encoding: DataEncoding,
+    /// Optional `<ValidRangeSet>` constraining legal numeric values.
+    pub valid_range: Option<ValidRangeSet>,
+    /// Optional `<DefaultAlarm><StaticAlarmRanges>` thresholds for monitoring telemetry.
+    pub default_alarm: Option<AlarmRanges>,
 }
 
 impl ParameterType {
@@ -518,4 +522,211 @@ pub struct Parameter {
     pub long_description: Option<NameId>,
     /// `initialValue`, verbatim, if present.
     pub initial_value: Option<NameId>,
+}
+
+/// A numeric interval defined by inclusive and/or exclusive bounds (`<ValidRange>`, `<*Range>`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NumericRange {
+    /// Inclusive lower bound (`minInclusive`).
+    pub min_inclusive: Option<f64>,
+    /// Inclusive upper bound (`maxInclusive`).
+    pub max_inclusive: Option<f64>,
+    /// Exclusive lower bound (`minExclusive`).
+    pub min_exclusive: Option<f64>,
+    /// Exclusive upper bound (`maxExclusive`).
+    pub max_exclusive: Option<f64>,
+}
+
+impl NumericRange {
+    /// Returns `true` if no bound is specified on this range.
+    #[must_use]
+    pub const fn is_unbounded(&self) -> bool {
+        self.min_inclusive.is_none()
+            && self.max_inclusive.is_none()
+            && self.min_exclusive.is_none()
+            && self.max_exclusive.is_none()
+    }
+
+    /// Returns `true` if `value` lies within every specified bound of this range.
+    #[must_use]
+    pub fn contains(&self, value: f64) -> bool {
+        if value.is_nan() {
+            return false;
+        }
+        if let Some(min) = self.min_inclusive {
+            if value < min {
+                return false;
+            }
+        }
+        if let Some(max) = self.max_inclusive {
+            if value > max {
+                return false;
+            }
+        }
+        if let Some(min) = self.min_exclusive {
+            if value <= min {
+                return false;
+            }
+        }
+        if let Some(max) = self.max_exclusive {
+            if value >= max {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Returns `true` when the lower bound exceeds the upper bound (impossible interval).
+    #[must_use]
+    pub fn is_inverted(&self) -> bool {
+        if let (Some(min), Some(max)) = (self.min_inclusive, self.max_inclusive) {
+            if min > max {
+                return true;
+            }
+        }
+        if let (Some(min), Some(max)) = (self.min_exclusive, self.max_exclusive) {
+            if min >= max {
+                return true;
+            }
+        }
+        if let (Some(min), Some(max)) = (self.min_inclusive, self.max_exclusive) {
+            if min >= max {
+                return true;
+            }
+        }
+        if let (Some(min), Some(max)) = (self.min_exclusive, self.max_inclusive) {
+            if min >= max {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// `<xtce:ValidRangeSet>` attached to an integer or float parameter/argument type.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ValidRangeSet {
+    /// `validRangeAppliesToCalibrated` attribute (XTCE default is `true`).
+    pub applies_to_calibrated: bool,
+    /// One or more valid intervals; a value is valid if it falls inside at least one range.
+    pub ranges: Vec<NumericRange>,
+}
+
+impl ValidRangeSet {
+    /// Returns `true` if `value` falls within any declared valid range (or if no ranges exist).
+    #[must_use]
+    pub fn is_valid(&self, value: f64) -> bool {
+        if self.ranges.is_empty() {
+            return true;
+        }
+        self.ranges.iter().any(|range| range.contains(value))
+    }
+}
+
+/// Severity level produced by evaluating XTCE `<StaticAlarmRanges>`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
+pub enum AlarmLevel {
+    /// Within all declared alarm limits.
+    #[default]
+    Normal,
+    /// Outside `WatchRange`.
+    Watch,
+    /// Outside `WarningRange`.
+    Warning,
+    /// Outside `DistressRange`.
+    Distress,
+    /// Outside `CriticalRange`.
+    Critical,
+    /// Outside `SevereRange`.
+    Severe,
+}
+
+impl AlarmLevel {
+    /// Uppercase canonical label for display and JSON serialization.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "NORMAL",
+            Self::Watch => "WATCH",
+            Self::Warning => "WARNING",
+            Self::Distress => "DISTRESS",
+            Self::Critical => "CRITICAL",
+            Self::Severe => "SEVERE",
+        }
+    }
+}
+
+/// `<xtce:DefaultAlarm><xtce:StaticAlarmRanges>` thresholds.
+///
+/// In OMG XTCE 1.2, each range defines the *nominal* band for that alarm severity: a value
+/// falling outside `CriticalRange` triggers [`AlarmLevel::Critical`], outside `WarningRange`
+/// triggers [`AlarmLevel::Warning`], and so on from most severe (`Severe`) to mildest (`Watch`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AlarmRanges {
+    /// `<WatchRange>`.
+    pub watch: Option<NumericRange>,
+    /// `<WarningRange>`.
+    pub warning: Option<NumericRange>,
+    /// `<DistressRange>`.
+    pub distress: Option<NumericRange>,
+    /// `<CriticalRange>`.
+    pub critical: Option<NumericRange>,
+    /// `<SevereRange>`.
+    pub severe: Option<NumericRange>,
+}
+
+impl AlarmRanges {
+    /// Returns `true` when no alarm bands are defined.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.watch.is_none()
+            && self.warning.is_none()
+            && self.distress.is_none()
+            && self.critical.is_none()
+            && self.severe.is_none()
+    }
+
+    /// Evaluates `value` against the declared alarm bands from most severe to mildest.
+    #[must_use]
+    pub fn evaluate(&self, value: f64) -> AlarmLevel {
+        if let Some(range) = self.severe {
+            if !range.contains(value) {
+                return AlarmLevel::Severe;
+            }
+        }
+        if let Some(range) = self.critical {
+            if !range.contains(value) {
+                return AlarmLevel::Critical;
+            }
+        }
+        if let Some(range) = self.distress {
+            if !range.contains(value) {
+                return AlarmLevel::Distress;
+            }
+        }
+        if let Some(range) = self.warning {
+            if !range.contains(value) {
+                return AlarmLevel::Warning;
+            }
+        }
+        if let Some(range) = self.watch {
+            if !range.contains(value) {
+                return AlarmLevel::Watch;
+            }
+        }
+        AlarmLevel::Normal
+    }
+
+    /// Iterates `(level, range)` pairs for every configured alarm band.
+    pub fn iter(&self) -> impl Iterator<Item = (AlarmLevel, NumericRange)> {
+        [
+            self.watch.map(|r| (AlarmLevel::Watch, r)),
+            self.warning.map(|r| (AlarmLevel::Warning, r)),
+            self.distress.map(|r| (AlarmLevel::Distress, r)),
+            self.critical.map(|r| (AlarmLevel::Critical, r)),
+            self.severe.map(|r| (AlarmLevel::Severe, r)),
+        ]
+        .into_iter()
+        .flatten()
+    }
 }
