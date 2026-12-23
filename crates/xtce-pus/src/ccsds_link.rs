@@ -1289,25 +1289,55 @@ mod tests {
             (state & 0xFF) as u8
         };
 
-        let mut buf = [0u8; 64];
-        let mut out = [0u8; 64];
-        for iter in 0..1000usize {
-            let len = iter % (buf.len() + 1);
+        let mut buf = [0u8; 1050];
+        let mut out = [0u8; 1050];
+        for len in 0..=buf.len() {
             for b in &mut buf[..len] {
                 *b = next_u8();
             }
-            let _ = TcFrameHeader::parse(&buf[..len]);
-            let _ = TcTransferFrame::parse(&buf[..len], (iter & 1) == 0);
-            let _ = decode_cltu(&buf[..len], &mut out);
+            let slice = &buf[..len];
+            let _ = TcFrameHeader::parse(slice);
+            if len >= 1 {
+                let _ = TcSegmentHeader::parse(slice[0]);
+            }
+            let _ = TcTransferFrame::parse(slice, (len & 1) == 0);
+            let _ = TcTransferFrame::parse(slice, (len & 1) != 0);
+            let _ = decode_cltu(slice, &mut out);
+            let _ = decode_cltu(slice, &mut out[..len.min(16)]);
             if len >= 4 {
-                let _ = Clcw::parse([buf[0], buf[1], buf[2], buf[3]]);
+                let _ = Clcw::parse([slice[0], slice[1], slice[2], slice[3]]);
             }
             if len >= 8 {
                 let mut blk = [
-                    buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+                    slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
                 ];
                 let _ = bch63_56_decode(&mut blk);
             }
+        }
+
+        // Structured stress pass: valid CLTU start/tail framing around random codeblocks and
+        // valid TC frame version/length around random payloads (exercises inner CRC/BCH loops).
+        for blocks in 0..=16usize {
+            let cltu_len = CLTU_START_SEQ.len() + blocks * BCH_CODEBLOCK_LEN + CLTU_TAIL_SEQ.len();
+            buf[..2].copy_from_slice(&CLTU_START_SEQ);
+            for b in &mut buf[2..cltu_len - CLTU_TAIL_SEQ.len()] {
+                *b = next_u8();
+            }
+            buf[cltu_len - CLTU_TAIL_SEQ.len()..cltu_len].copy_from_slice(&CLTU_TAIL_SEQ);
+            let _ = decode_cltu(&buf[..cltu_len], &mut out);
+            let _ = decode_cltu(&buf[..cltu_len], &mut out[..blocks.saturating_mul(3)]);
+        }
+
+        for len in (TC_PRIMARY_HEADER_LEN + 1)..=MAX_TC_FRAME_LEN {
+            for b in &mut buf[..len] {
+                *b = next_u8();
+            }
+            let wire_len = (len - 1) as u16;
+            buf[0] &= 0x3F; // version 0
+            buf[2] = (buf[2] & 0xFC) | ((wire_len >> 8) as u8 & 0x03);
+            buf[3] = (wire_len & 0xFF) as u8;
+            let _ = TcTransferFrame::parse(&buf[..len], false);
+            let _ = TcTransferFrame::parse(&buf[..len], true);
         }
     }
 }

@@ -1125,4 +1125,73 @@ mod tests {
             .expect("syncs cleanly at FHP");
         assert_eq!(out, vec![pkt]);
     }
+
+    proptest::proptest! {
+        #[test]
+        fn header_parse_and_verify_fecf_never_panic(
+            data in proptest::collection::vec(proptest::num::u8::ANY, 0..=256),
+        ) {
+            let _ = TmFrameHeader::parse(&data);
+            let _ = verify_fecf(&data);
+
+            // Appending the computed big-endian CRC-16-CCITT must validate cleanly.
+            let mut with_fecf = data;
+            let crc = crc16_ccitt(&with_fecf);
+            with_fecf.extend_from_slice(&crc.to_be_bytes());
+            proptest::prop_assert!(verify_fecf(&with_fecf));
+        }
+
+        #[test]
+        fn reassembler_never_panics_on_arbitrary_bytes(
+            data in proptest::collection::vec(proptest::num::u8::ANY, 0..=256),
+            frame_length in 0usize..=260,
+            has_fecf in proptest::bool::ANY,
+            virtual_channel in proptest::option::of(0u8..=9),
+        ) {
+            let mut reassembler = TmFrameReassembler::new(TmFrameConfig {
+                frame_length,
+                has_fecf,
+                virtual_channel,
+            });
+            let _ = reassembler.push_frame_with(&data, |_pkt| {});
+
+            // Also push the slice as its own exact-length frame to traverse header/FHP checks.
+            let mut exact = TmFrameReassembler::new(TmFrameConfig {
+                frame_length: data.len(),
+                has_fecf,
+                virtual_channel,
+            });
+            let _ = exact.push_frame_with(&data, |_pkt| {});
+        }
+
+        #[test]
+        fn reassembler_never_panics_on_multi_frame_streams(
+            frames in proptest::collection::vec(
+                proptest::collection::vec(proptest::num::u8::ANY, 1..=64),
+                1..=6,
+            ),
+            has_fecf in proptest::bool::ANY,
+            virtual_channel in proptest::option::of(0u8..=7),
+        ) {
+            let frame_length = frames[0].len();
+            let mut reassembler = TmFrameReassembler::new(TmFrameConfig {
+                frame_length,
+                has_fecf,
+                virtual_channel,
+            });
+            for mut frame in frames {
+                frame.resize(frame_length, 0);
+                // Force version=0 so the reassembler reaches synch/secondary-header/FHP paths.
+                frame[0] &= 0x3F;
+                if has_fecf && frame.len() >= TM_FECF_LEN {
+                    let body_end = frame.len() - TM_FECF_LEN;
+                    let crc = crc16_ccitt(&frame[..body_end]);
+                    let [hi, lo] = crc.to_be_bytes();
+                    frame[body_end] = hi;
+                    frame[body_end + 1] = lo;
+                }
+                let _ = reassembler.push_frame_with(&frame, |_pkt| {});
+            }
+        }
+    }
 }
