@@ -12,6 +12,7 @@ const CASES: &[(&str, &str, Option<&str>)] = &[
         "ctim/ctim_xtce_v1.xml",
         Some("CCSDSTelemetryPacket"),
     ),
+    ("jpss", "jpss/jpss1_geolocation_xtce_v1.xml", None),
     // Both of these have a binary field whose width comes from PKT_LEN, and two more fields
     // after it — so their offsets are only known while decoding. They are the reason the
     // generator has a cursor at all.
@@ -72,4 +73,258 @@ fn main() {
         std::fs::write(out_dir.join(format!("{module}.rs")), source)
             .unwrap_or_else(|error| panic!("{module}.rs: {error}"));
     }
+
+    let pus_db = xtce_model::XtceDb::from_xml(ECSS_PUS_XTCE_XML)
+        .unwrap_or_else(|error| panic!("ecss_pus: {error}"));
+    let pus_source = xtce_codegen::generate(
+        &pus_db,
+        &xtce_codegen::Options {
+            root: None,
+            source_label: Some("ecss_pus_c.xml".to_owned()),
+        },
+    )
+    .unwrap_or_else(|error| panic!("ecss_pus: {error}"));
+    std::fs::write(out_dir.join("ecss_pus.rs"), pus_source)
+        .unwrap_or_else(|error| panic!("ecss_pus.rs: {error}"));
 }
+
+/// XTCE 1.2 definition matching ECSS-E-ST-70-41C (PUS-C) telemetry frames emitted by `xtce-pus`.
+const ECSS_PUS_XTCE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xtce:SpaceSystem name="ECSS_PUS_EO_Satellite" xmlns:xtce="http://www.omg.org/spec/XTCE/20180204">
+  <xtce:TelemetryMetaData>
+    <xtce:ParameterTypeSet>
+      <xtce:IntegerParameterType name="U3_T" signed="false">
+        <xtce:IntegerDataEncoding sizeInBits="3" encoding="unsigned"/>
+      </xtce:IntegerParameterType>
+      <xtce:IntegerParameterType name="U1_T" signed="false">
+        <xtce:IntegerDataEncoding sizeInBits="1" encoding="unsigned"/>
+      </xtce:IntegerParameterType>
+      <xtce:IntegerParameterType name="U2_T" signed="false">
+        <xtce:IntegerDataEncoding sizeInBits="2" encoding="unsigned"/>
+      </xtce:IntegerParameterType>
+      <xtce:IntegerParameterType name="U4_T" signed="false">
+        <xtce:IntegerDataEncoding sizeInBits="4" encoding="unsigned"/>
+      </xtce:IntegerParameterType>
+      <xtce:IntegerParameterType name="U8_T" signed="false">
+        <xtce:IntegerDataEncoding sizeInBits="8" encoding="unsigned"/>
+      </xtce:IntegerParameterType>
+      <xtce:IntegerParameterType name="U11_T" signed="false">
+        <xtce:IntegerDataEncoding sizeInBits="11" encoding="unsigned"/>
+      </xtce:IntegerParameterType>
+      <xtce:IntegerParameterType name="U14_T" signed="false">
+        <xtce:IntegerDataEncoding sizeInBits="14" encoding="unsigned"/>
+      </xtce:IntegerParameterType>
+      <xtce:IntegerParameterType name="U16_T" signed="false">
+        <xtce:IntegerDataEncoding sizeInBits="16" encoding="unsigned"/>
+      </xtce:IntegerParameterType>
+      <xtce:IntegerParameterType name="U32_T" signed="false">
+        <xtce:IntegerDataEncoding sizeInBits="32" encoding="unsigned"/>
+      </xtce:IntegerParameterType>
+      <xtce:IntegerParameterType name="VBUS_V_T" signed="false">
+        <xtce:IntegerDataEncoding sizeInBits="16" encoding="unsigned">
+          <xtce:DefaultCalibrator>
+            <xtce:PolynomialCalibrator>
+              <xtce:Term exponent="0" coefficient="0.0"/>
+              <xtce:Term exponent="1" coefficient="0.001"/>
+            </xtce:PolynomialCalibrator>
+          </xtce:DefaultCalibrator>
+        </xtce:IntegerDataEncoding>
+      </xtce:IntegerParameterType>
+      <xtce:IntegerParameterType name="TEMP_C_T" signed="true">
+        <xtce:IntegerDataEncoding sizeInBits="16" encoding="twosComplement">
+          <xtce:DefaultCalibrator>
+            <xtce:PolynomialCalibrator>
+              <xtce:Term exponent="0" coefficient="0.0"/>
+              <xtce:Term exponent="1" coefficient="0.01"/>
+            </xtce:PolynomialCalibrator>
+          </xtce:DefaultCalibrator>
+        </xtce:IntegerDataEncoding>
+      </xtce:IntegerParameterType>
+      <xtce:EnumeratedParameterType name="OBC_MODE_T">
+        <xtce:IntegerDataEncoding sizeInBits="8" encoding="unsigned"/>
+        <xtce:EnumerationList>
+          <xtce:Enumeration value="0" label="SAFE"/>
+          <xtce:Enumeration value="1" label="IDLE"/>
+          <xtce:Enumeration value="2" label="NOMINAL"/>
+          <xtce:Enumeration value="3" label="EO_IMAGING"/>
+        </xtce:EnumerationList>
+      </xtce:EnumeratedParameterType>
+    </xtce:ParameterTypeSet>
+    <xtce:ParameterSet>
+      <xtce:Parameter name="CCSDS_VERSION" parameterTypeRef="U3_T"/>
+      <xtce:Parameter name="CCSDS_TYPE" parameterTypeRef="U1_T"/>
+      <xtce:Parameter name="CCSDS_SEC_HDR" parameterTypeRef="U1_T"/>
+      <xtce:Parameter name="CCSDS_APID" parameterTypeRef="U11_T"/>
+      <xtce:Parameter name="CCSDS_SEQ_FLAGS" parameterTypeRef="U2_T"/>
+      <xtce:Parameter name="CCSDS_SEQ_COUNT" parameterTypeRef="U14_T"/>
+      <xtce:Parameter name="CCSDS_DATA_LEN" parameterTypeRef="U16_T"/>
+      <xtce:Parameter name="PUS_VERSION" parameterTypeRef="U4_T"/>
+      <xtce:Parameter name="PUS_TIME_REF" parameterTypeRef="U4_T"/>
+      <xtce:Parameter name="PUS_SERVICE" parameterTypeRef="U8_T"/>
+      <xtce:Parameter name="PUS_SUBTYPE" parameterTypeRef="U8_T"/>
+      <xtce:Parameter name="PUS_MSG_COUNTER" parameterTypeRef="U16_T"/>
+      <xtce:Parameter name="PUS_DEST_ID" parameterTypeRef="U16_T"/>
+      <xtce:Parameter name="CUC_COARSE_S" parameterTypeRef="U32_T"/>
+      <xtce:Parameter name="CUC_FINE_SUB" parameterTypeRef="U16_T"/>
+      <xtce:Parameter name="VERIF_REQ_ID" parameterTypeRef="U32_T"/>
+      <xtce:Parameter name="VERIF_FAIL_CODE" parameterTypeRef="U16_T"/>
+      <xtce:Parameter name="HK_SID" parameterTypeRef="U16_T"/>
+      <xtce:Parameter name="OBC_UPTIME_S" parameterTypeRef="U32_T"/>
+      <xtce:Parameter name="OBC_VBUS_V" parameterTypeRef="VBUS_V_T"/>
+      <xtce:Parameter name="OBC_TEMP_C" parameterTypeRef="TEMP_C_T"/>
+      <xtce:Parameter name="OBC_MODE" parameterTypeRef="OBC_MODE_T"/>
+      <xtce:Parameter name="EVENT_ID" parameterTypeRef="U16_T"/>
+      <xtce:Parameter name="EVENT_AUX_U16" parameterTypeRef="U16_T"/>
+      <xtce:Parameter name="MEM_ID" parameterTypeRef="U8_T"/>
+      <xtce:Parameter name="MEM_ADDR" parameterTypeRef="U32_T"/>
+      <xtce:Parameter name="MEM_LEN" parameterTypeRef="U16_T"/>
+      <xtce:Parameter name="MEM_CRC16" parameterTypeRef="U16_T"/>
+      <xtce:Parameter name="SCHED_ENABLED" parameterTypeRef="U8_T"/>
+      <xtce:Parameter name="SCHED_PENDING" parameterTypeRef="U16_T"/>
+      <xtce:Parameter name="PEC_CRC16" parameterTypeRef="U16_T"/>
+    </xtce:ParameterSet>
+    <xtce:ContainerSet>
+      <xtce:SequenceContainer name="CCSDSPacket" abstract="true">
+        <xtce:EntryList>
+          <xtce:ParameterRefEntry parameterRef="CCSDS_VERSION"/>
+          <xtce:ParameterRefEntry parameterRef="CCSDS_TYPE"/>
+          <xtce:ParameterRefEntry parameterRef="CCSDS_SEC_HDR"/>
+          <xtce:ParameterRefEntry parameterRef="CCSDS_APID"/>
+          <xtce:ParameterRefEntry parameterRef="CCSDS_SEQ_FLAGS"/>
+          <xtce:ParameterRefEntry parameterRef="CCSDS_SEQ_COUNT"/>
+          <xtce:ParameterRefEntry parameterRef="CCSDS_DATA_LEN"/>
+          <xtce:ParameterRefEntry parameterRef="PUS_VERSION"/>
+          <xtce:ParameterRefEntry parameterRef="PUS_TIME_REF"/>
+          <xtce:ParameterRefEntry parameterRef="PUS_SERVICE"/>
+          <xtce:ParameterRefEntry parameterRef="PUS_SUBTYPE"/>
+          <xtce:ParameterRefEntry parameterRef="PUS_MSG_COUNTER"/>
+          <xtce:ParameterRefEntry parameterRef="PUS_DEST_ID"/>
+          <xtce:ParameterRefEntry parameterRef="CUC_COARSE_S"/>
+          <xtce:ParameterRefEntry parameterRef="CUC_FINE_SUB"/>
+        </xtce:EntryList>
+      </xtce:SequenceContainer>
+      <xtce:SequenceContainer name="TM_1_1_AcceptSuccess">
+        <xtce:BaseContainer containerRef="CCSDSPacket">
+          <xtce:RestrictionCriteria>
+            <xtce:ComparisonList>
+              <xtce:Comparison parameterRef="PUS_SERVICE" value="1"/>
+              <xtce:Comparison parameterRef="PUS_SUBTYPE" value="1"/>
+            </xtce:ComparisonList>
+          </xtce:RestrictionCriteria>
+        </xtce:BaseContainer>
+        <xtce:EntryList>
+          <xtce:ParameterRefEntry parameterRef="VERIF_REQ_ID"/>
+          <xtce:ParameterRefEntry parameterRef="PEC_CRC16"/>
+        </xtce:EntryList>
+      </xtce:SequenceContainer>
+      <xtce:SequenceContainer name="TM_1_2_AcceptFailure">
+        <xtce:BaseContainer containerRef="CCSDSPacket">
+          <xtce:RestrictionCriteria>
+            <xtce:ComparisonList>
+              <xtce:Comparison parameterRef="PUS_SERVICE" value="1"/>
+              <xtce:Comparison parameterRef="PUS_SUBTYPE" value="2"/>
+            </xtce:ComparisonList>
+          </xtce:RestrictionCriteria>
+        </xtce:BaseContainer>
+        <xtce:EntryList>
+          <xtce:ParameterRefEntry parameterRef="VERIF_REQ_ID"/>
+          <xtce:ParameterRefEntry parameterRef="VERIF_FAIL_CODE"/>
+          <xtce:ParameterRefEntry parameterRef="PEC_CRC16"/>
+        </xtce:EntryList>
+      </xtce:SequenceContainer>
+      <xtce:SequenceContainer name="TM_1_7_CompleteSuccess">
+        <xtce:BaseContainer containerRef="CCSDSPacket">
+          <xtce:RestrictionCriteria>
+            <xtce:ComparisonList>
+              <xtce:Comparison parameterRef="PUS_SERVICE" value="1"/>
+              <xtce:Comparison parameterRef="PUS_SUBTYPE" value="7"/>
+            </xtce:ComparisonList>
+          </xtce:RestrictionCriteria>
+        </xtce:BaseContainer>
+        <xtce:EntryList>
+          <xtce:ParameterRefEntry parameterRef="VERIF_REQ_ID"/>
+          <xtce:ParameterRefEntry parameterRef="PEC_CRC16"/>
+        </xtce:EntryList>
+      </xtce:SequenceContainer>
+      <xtce:SequenceContainer name="TM_3_25_ObcHousekeeping">
+        <xtce:BaseContainer containerRef="CCSDSPacket">
+          <xtce:RestrictionCriteria>
+            <xtce:ComparisonList>
+              <xtce:Comparison parameterRef="PUS_SERVICE" value="3"/>
+              <xtce:Comparison parameterRef="PUS_SUBTYPE" value="25"/>
+            </xtce:ComparisonList>
+          </xtce:RestrictionCriteria>
+        </xtce:BaseContainer>
+        <xtce:EntryList>
+          <xtce:ParameterRefEntry parameterRef="HK_SID"/>
+          <xtce:ParameterRefEntry parameterRef="OBC_UPTIME_S"/>
+          <xtce:ParameterRefEntry parameterRef="OBC_VBUS_V"/>
+          <xtce:ParameterRefEntry parameterRef="OBC_TEMP_C"/>
+          <xtce:ParameterRefEntry parameterRef="OBC_MODE"/>
+          <xtce:ParameterRefEntry parameterRef="PEC_CRC16"/>
+        </xtce:EntryList>
+      </xtce:SequenceContainer>
+      <xtce:SequenceContainer name="TM_5_2_EventLowAnomaly">
+        <xtce:BaseContainer containerRef="CCSDSPacket">
+          <xtce:RestrictionCriteria>
+            <xtce:ComparisonList>
+              <xtce:Comparison parameterRef="PUS_SERVICE" value="5"/>
+              <xtce:Comparison parameterRef="PUS_SUBTYPE" value="2"/>
+            </xtce:ComparisonList>
+          </xtce:RestrictionCriteria>
+        </xtce:BaseContainer>
+        <xtce:EntryList>
+          <xtce:ParameterRefEntry parameterRef="EVENT_ID"/>
+          <xtce:ParameterRefEntry parameterRef="EVENT_AUX_U16"/>
+          <xtce:ParameterRefEntry parameterRef="PEC_CRC16"/>
+        </xtce:EntryList>
+      </xtce:SequenceContainer>
+      <xtce:SequenceContainer name="TM_6_10_MemoryCheckReport">
+        <xtce:BaseContainer containerRef="CCSDSPacket">
+          <xtce:RestrictionCriteria>
+            <xtce:ComparisonList>
+              <xtce:Comparison parameterRef="PUS_SERVICE" value="6"/>
+              <xtce:Comparison parameterRef="PUS_SUBTYPE" value="10"/>
+            </xtce:ComparisonList>
+          </xtce:RestrictionCriteria>
+        </xtce:BaseContainer>
+        <xtce:EntryList>
+          <xtce:ParameterRefEntry parameterRef="MEM_ID"/>
+          <xtce:ParameterRefEntry parameterRef="MEM_ADDR"/>
+          <xtce:ParameterRefEntry parameterRef="MEM_LEN"/>
+          <xtce:ParameterRefEntry parameterRef="MEM_CRC16"/>
+          <xtce:ParameterRefEntry parameterRef="PEC_CRC16"/>
+        </xtce:EntryList>
+      </xtce:SequenceContainer>
+      <xtce:SequenceContainer name="TM_11_13_ScheduleSummary">
+        <xtce:BaseContainer containerRef="CCSDSPacket">
+          <xtce:RestrictionCriteria>
+            <xtce:ComparisonList>
+              <xtce:Comparison parameterRef="PUS_SERVICE" value="11"/>
+              <xtce:Comparison parameterRef="PUS_SUBTYPE" value="13"/>
+            </xtce:ComparisonList>
+          </xtce:RestrictionCriteria>
+        </xtce:BaseContainer>
+        <xtce:EntryList>
+          <xtce:ParameterRefEntry parameterRef="SCHED_ENABLED"/>
+          <xtce:ParameterRefEntry parameterRef="SCHED_PENDING"/>
+          <xtce:ParameterRefEntry parameterRef="PEC_CRC16"/>
+        </xtce:EntryList>
+      </xtce:SequenceContainer>
+      <xtce:SequenceContainer name="TM_17_2_AreYouAliveReport">
+        <xtce:BaseContainer containerRef="CCSDSPacket">
+          <xtce:RestrictionCriteria>
+            <xtce:ComparisonList>
+              <xtce:Comparison parameterRef="PUS_SERVICE" value="17"/>
+              <xtce:Comparison parameterRef="PUS_SUBTYPE" value="2"/>
+            </xtce:ComparisonList>
+          </xtce:RestrictionCriteria>
+        </xtce:BaseContainer>
+        <xtce:EntryList>
+          <xtce:ParameterRefEntry parameterRef="PEC_CRC16"/>
+        </xtce:EntryList>
+      </xtce:SequenceContainer>
+    </xtce:ContainerSet>
+  </xtce:TelemetryMetaData>
+</xtce:SpaceSystem>
+"#;

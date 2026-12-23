@@ -129,6 +129,31 @@ fn generated_matches_interpreted_on_every_packet() {
     assert_eq!(compared, 7200, "the whole stream should have been compared");
 }
 
+#[test]
+fn generated_roundtrip_encodes_every_jpss_packet_bit_for_bit() {
+    let stream = std::fs::read(testdata(STREAM)).expect("packet stream is present");
+    let mut out = [0u8; 128];
+    let mut count = 0usize;
+
+    for (index, framed) in PacketIter::new(&stream, 0).enumerate() {
+        let bytes = framed.expect("the stream is well framed").bytes();
+        let decoded = generated::decode(bytes)
+            .unwrap_or_else(|error| panic!("packet {index}: decode failed: {error}"));
+        let written = decoded
+            .encode(&mut out)
+            .unwrap_or_else(|error| panic!("packet {index}: encode failed: {error}"));
+        assert_eq!(written, generated::JpssAttEphem::BYTE_LEN);
+        assert_eq!(
+            &out[..written],
+            bytes,
+            "packet {index}: re-encoded bytes differ from original"
+        );
+        count += 1;
+    }
+
+    assert_eq!(count, 7200, "all 7200 JPSS-1 packets should round-trip");
+}
+
 /// Compares by bit pattern, so a NaN matches a NaN and `-0.0` does not match `0.0`.
 fn same_raw(generated: &generated::Value, interpreted: &RawValue<'_>) -> bool {
     match (generated, interpreted) {

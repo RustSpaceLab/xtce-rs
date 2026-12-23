@@ -18,8 +18,8 @@ use proc_macro2::{Ident, Literal, Span, TokenStream};
 use quote::quote;
 
 use crate::plan::{
-    Calibration, ContainerPlan, Criterion, Field, Guard, GuardTest, Node, Plan, Repr, TextCharset,
-    TextDelimiter, Width,
+    Calibration, ContainerPlan, Criterion, Field, FixedBits, Guard, GuardTest, Node, Plan, Repr,
+    TextCharset, TextDelimiter, Width,
 };
 use xtce_model::{CompareOp, IntegerCoding};
 
@@ -80,6 +80,7 @@ fn items(plan: &Plan) -> String {
 
 /// Items every generated module needs, independent of the definition.
 fn preamble() -> TokenStream {
+    let encode_error = encode_error_preamble();
     quote! {
         /// Why a packet could not be decoded.
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -185,6 +186,8 @@ fn preamble() -> TokenStream {
 
         impl core::error::Error for DecodeError {}
 
+        #encode_error
+
         /// A decoded value, in the same shape the interpreted decoder produces.
         ///
         /// Text and binary values borrow from the packet, so nothing is copied out of it.
@@ -205,6 +208,52 @@ fn preamble() -> TokenStream {
             /// Bytes as they appear in the packet.
             Bytes(&'a [u8]),
         }
+    }
+}
+
+fn encode_error_preamble() -> TokenStream {
+    quote! {
+        /// Why a packet could not be encoded.
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub enum EncodeError {
+            /// The caller's buffer is shorter than the container's encoded byte length.
+            BufferTooShort {
+                /// Bytes the container needs.
+                needed: usize,
+                /// Bytes the buffer has.
+                got: usize,
+            },
+            /// A field's value does not fit in its declared bit width or byte span.
+            ValueOutOfRange {
+                /// The parameter being encoded.
+                field: &'static str,
+            },
+            /// The container has a data-dependent layout and cannot be statically encoded.
+            DynamicContainer {
+                /// The container being encoded.
+                container: &'static str,
+            },
+        }
+
+        impl core::fmt::Display for EncodeError {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                match self {
+                    Self::BufferTooShort { needed, got } => {
+                        write!(f, "buffer has {got} byte(s), container needs {needed}")
+                    }
+                    Self::ValueOutOfRange { field } => {
+                        write!(f, "{field}: value is out of range for its declared width")
+                    }
+                    Self::DynamicContainer { container } => write!(
+                        f,
+                        "{container}: container has a dynamic layout and cannot be statically \
+                         encoded"
+                    ),
+                }
+            }
+        }
+
+        impl core::error::Error for EncodeError {}
     }
 }
 
@@ -239,6 +288,9 @@ fn container(plan: &ContainerPlan) -> TokenStream {
 
                 /// Bytes a packet must have for this container to decode.
                 pub const BYTE_LENGTH: usize = #byte_length;
+
+                /// Encoded byte length of this container.
+                pub const BYTE_LEN: usize = #byte_length;
             },
         )
     } else {
@@ -266,6 +318,24 @@ fn container(plan: &ContainerPlan) -> TokenStream {
     let fields = plan.fields.iter().flat_map(struct_fields);
     let accessors = plan.fields.iter().filter_map(accessor);
     let body = decode_body(plan);
+    let encode_method = if plan.bit_length.is_some() && !plan.is_dynamic() {
+        let encode_body = encode_body(plan);
+        quote! {
+            /// Encodes this container into `buf`, returning the number of bytes written.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`EncodeError::BufferTooShort`] if `buf` has fewer than
+            /// [`Self::BYTE_LEN`] bytes, or [`EncodeError::ValueOutOfRange`] if any field's
+            /// raw value does not fit its declared width.
+            #[inline]
+            pub fn encode(&self, buf: &mut [u8]) -> Result<usize, EncodeError> {
+                #encode_body
+            }
+        }
+    } else {
+        quote!()
+    };
 
     // An entry list may name the same parameter twice — CTIM's `APID_20_Packet` has two
     // `SPARE_8` entries. The struct keeps both, because both really are in the packet at
@@ -319,6 +389,8 @@ fn container(plan: &ContainerPlan) -> TokenStream {
             pub fn decode(data: #data_ref) -> Result<Self, DecodeError> {
                 #body
             }
+
+            #encode_method
 
             /// Calls `visit(name, raw, engineering)` for every field, in decode order.
             ///
@@ -563,6 +635,221 @@ fn decode_body(plan: &ContainerPlan) -> TokenStream {
         #narrow
         #(#statements)*
         Ok(Self { #(#names),* })
+    }
+}
+
+/// The body of a fixed-layout container's `encode`.
+fn encode_body(plan: &ContainerPlan) -> TokenStream {
+    let fixed_writes = plan.fixed.iter().filter_map(encode_fixed);
+    let field_writes = plan.fields.iter().map(encode_field);
+
+    quote! {
+        let Some(out) = buf.get_mut(..Self::BYTE_LEN) else {
+            return Err(EncodeError::BufferTooShort {
+                needed: Self::BYTE_LEN,
+                got: buf.len(),
+            });
+        };
+        out.fill(0);
+        #(#fixed_writes)*
+        #(#field_writes)*
+        Ok(Self::BYTE_LEN)
+    }
+}
+
+/// Statement that writes one `<FixedValueEntry>` into `out`.
+fn encode_fixed(fixed: &FixedBits) -> Option<TokenStream> {
+    if fixed.bit_width == 0 {
+        return None;
+    }
+    let offset = Literal::usize_unsuffixed(fixed.bit_offset);
+    let width = Literal::u32_unsuffixed(fixed.bit_width);
+    if fixed.bit_width <= 64 {
+        let mut value = 0u64;
+        for &byte in &fixed.value {
+            value = (value << 8) | u64::from(byte);
+        }
+        let value = Literal::u64_unsuffixed(value);
+        Some(quote! { write_bits_be(out, #offset, #width, #value); })
+    } else {
+        let bytes = fixed.value.iter().map(|&byte| Literal::u8_unsuffixed(byte));
+        Some(quote! { write_fixed_bits(out, #offset, #width, &[#(#bytes),*]); })
+    }
+}
+
+/// Statement that encodes one fixed-span field into `out`.
+fn encode_field(field: &Field) -> TokenStream {
+    let Some((offset, width)) = field.static_span() else {
+        return quote! {
+            compile_error!("xtce-codegen: encode of a field with no fixed span")
+        };
+    };
+
+    let name = ident(&field.ident);
+    let xtce_name = &field.xtce_name;
+    let off_lit = Literal::usize_unsuffixed(offset);
+    let w_lit = Literal::u32_unsuffixed(width);
+    let swap = field.swap_bytes && width > 8;
+
+    match &field.repr {
+        Repr::Unsigned | Repr::Bool | Repr::Enumerated(_) => {
+            if swap {
+                quote! { write_unsigned_swapped(out, #off_lit, #w_lit, self.#name, #xtce_name)?; }
+            } else {
+                quote! { write_unsigned_be(out, #off_lit, #w_lit, self.#name, #xtce_name)?; }
+            }
+        }
+        Repr::Signed(coding) => encode_signed_field(field, *coding, &name, &off_lit, &w_lit, swap),
+        Repr::Float16 => {
+            let bits = encode_maybe_swap(quote! { u64::from(f64_to_half(self.#name)) }, 16, swap);
+            quote! { write_bits_be(out, #off_lit, 16, #bits); }
+        }
+        Repr::Float32 => {
+            let bits = encode_maybe_swap(
+                quote! { u64::from((self.#name as f32).to_bits()) },
+                32,
+                swap,
+            );
+            quote! { write_bits_be(out, #off_lit, 32, #bits); }
+        }
+        Repr::Float64 => {
+            let bits = encode_maybe_swap(quote! { self.#name.to_bits() }, 64, swap);
+            quote! { write_bits_be(out, #off_lit, 64, #bits); }
+        }
+        Repr::Mil1750a => {
+            let bits = encode_maybe_swap(quote! { f64_to_mil_std_1750a(self.#name) }, 32, swap);
+            quote! { write_bits_be(out, #off_lit, 32, #bits); }
+        }
+        Repr::Binary => {
+            let start = Literal::usize_unsuffixed(offset / 8);
+            let len = Literal::usize_unsuffixed(width as usize / 8);
+            quote! { write_bytes(out, #start, #len, self.#name, #xtce_name)?; }
+        }
+        Repr::Text { delimiter, .. } => encode_text_field(field, delimiter, &name, offset, width),
+    }
+}
+
+fn encode_maybe_swap(bits: TokenStream, width: u32, swap: bool) -> TokenStream {
+    if swap {
+        let w = Literal::u32_unsuffixed(width);
+        quote! { swap_byte_order(#bits, #w) }
+    } else {
+        bits
+    }
+}
+
+fn encode_signed_field(
+    field: &Field,
+    coding: IntegerCoding,
+    name: &Ident,
+    off_lit: &Literal,
+    w_lit: &Literal,
+    swap: bool,
+) -> TokenStream {
+    let xtce_name = &field.xtce_name;
+    match coding {
+        IntegerCoding::Unsigned => {
+            let write = if swap {
+                quote! { write_unsigned_swapped(out, #off_lit, #w_lit, self.#name as u64, #xtce_name)?; }
+            } else {
+                quote! { write_unsigned_be(out, #off_lit, #w_lit, self.#name as u64, #xtce_name)?; }
+            };
+            quote! {
+                if self.#name < 0 {
+                    return Err(EncodeError::ValueOutOfRange { field: #xtce_name });
+                }
+                #write
+            }
+        }
+        IntegerCoding::TwosComplement => {
+            if unmasked_sign(field) {
+                quote! {
+                    write_twos_swapped_unmasked(out, #off_lit, #w_lit, self.#name, #xtce_name)?;
+                }
+            } else if swap {
+                quote! { write_twos_swapped(out, #off_lit, #w_lit, self.#name, #xtce_name)?; }
+            } else {
+                quote! { write_twos_be(out, #off_lit, #w_lit, self.#name, #xtce_name)?; }
+            }
+        }
+        IntegerCoding::SignMagnitude => {
+            if swap {
+                quote! {
+                    write_sign_magnitude_swapped(out, #off_lit, #w_lit, self.#name, #xtce_name)?;
+                }
+            } else {
+                quote! { write_sign_magnitude_be(out, #off_lit, #w_lit, self.#name, #xtce_name)?; }
+            }
+        }
+        IntegerCoding::OnesComplement => {
+            if swap {
+                quote! { write_ones_swapped(out, #off_lit, #w_lit, self.#name, #xtce_name)?; }
+            } else {
+                quote! { write_ones_be(out, #off_lit, #w_lit, self.#name, #xtce_name)?; }
+            }
+        }
+    }
+}
+
+fn encode_text_field(
+    field: &Field,
+    delimiter: &TextDelimiter,
+    name: &Ident,
+    offset: usize,
+    width: u32,
+) -> TokenStream {
+    let xtce_name = &field.xtce_name;
+    let start = Literal::usize_unsuffixed(offset / 8);
+    let len = Literal::usize_unsuffixed(width as usize / 8);
+    let raw_name = ident(field.raw_ident.as_deref().unwrap_or(&field.ident));
+    match delimiter {
+        TextDelimiter::WholeBuffer => quote! {
+            write_bytes(
+                out,
+                #start,
+                #len,
+                if !self.#name.is_empty() {
+                    self.#name.as_bytes()
+                } else {
+                    self.#raw_name
+                },
+                #xtce_name,
+            )?;
+        },
+        TextDelimiter::TerminationChar(bytes) => {
+            let terminator = bytes.iter().map(|byte| Literal::u8_unsuffixed(*byte));
+            quote! {
+                if !self.#raw_name.is_empty() {
+                    write_bytes(out, #start, #len, self.#raw_name, #xtce_name)?;
+                } else {
+                    write_text_terminated(
+                        out,
+                        #start,
+                        #len,
+                        self.#name.as_bytes(),
+                        &[#(#terminator),*],
+                        #xtce_name,
+                    )?;
+                }
+            }
+        }
+        TextDelimiter::LeadingSize { size_in_bits } => {
+            let size = Literal::u32_unsuffixed(*size_in_bits);
+            quote! {
+                if !self.#raw_name.is_empty() {
+                    write_bytes(out, #start, #len, self.#raw_name, #xtce_name)?;
+                } else {
+                    write_text_leading(
+                        out,
+                        #start,
+                        #len,
+                        self.#name.as_bytes(),
+                        #size,
+                        #xtce_name,
+                    )?;
+                }
+            }
+        }
     }
 }
 
@@ -1278,6 +1565,37 @@ fn packet_enum(plan: &Plan) -> TokenStream {
         quote! { Self::#variant(packet) => packet.for_each_value(visit), }
     });
 
+    let encoded_len_arms = plan.containers.iter().map(|container| {
+        let variant = ident(&container.type_ident);
+        if container.bit_length.is_some() && !container.is_dynamic() {
+            quote! { Self::#variant(_) => Some(#variant::BYTE_LEN), }
+        } else {
+            quote! { Self::#variant(_) => None, }
+        }
+    });
+
+    let has_fixed_container = plan
+        .containers
+        .iter()
+        .any(|container| container.bit_length.is_some() && !container.is_dynamic());
+    let unused_buf = if has_fixed_container {
+        quote!()
+    } else {
+        quote! { let _ = buf; }
+    };
+    let encode_arms = plan.containers.iter().map(|container| {
+        let variant = ident(&container.type_ident);
+        if container.bit_length.is_some() && !container.is_dynamic() {
+            quote! { Self::#variant(packet) => packet.encode(buf), }
+        } else {
+            quote! {
+                Self::#variant(_) => Err(EncodeError::DynamicContainer {
+                    container: #variant::NAME,
+                }),
+            }
+        }
+    });
+
     quote! {
         /// A packet, decoded as whichever container matched.
         #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1305,6 +1623,31 @@ fn packet_enum(plan: &Plan) -> TokenStream {
             ) {
                 match self {
                     #(#visit_arms)*
+                }
+            }
+
+            /// Returns the encoded byte length of this packet when its container has a fixed
+            /// layout, or `None` if the container has a data-dependent width.
+            #[inline]
+            pub fn encoded_len(&self) -> Option<usize> {
+                match self {
+                    #(#encoded_len_arms)*
+                }
+            }
+
+            /// Encodes this packet into `buf`, returning the number of bytes written.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`EncodeError::BufferTooShort`] if `buf` is smaller than the container's
+            /// encoded byte length, [`EncodeError::ValueOutOfRange`] if a field value does not
+            /// fit its declared width, or [`EncodeError::DynamicContainer`] if the matched
+            /// container has a data-dependent width.
+            #[inline]
+            pub fn encode(&self, buf: &mut [u8]) -> Result<usize, EncodeError> {
+                #unused_buf
+                match self {
+                    #(#encode_arms)*
                 }
             }
         }
@@ -1675,8 +2018,8 @@ fn helpers(plan: &Plan) -> TokenStream {
     let needs_powi = needs_power || needs_mil;
     let needs_spline = calibrations().any(|c| matches!(c, Calibration::Spline(_)));
 
-    // Only where a swap survives the reversed-load shortcut: a field off a byte boundary, or
-    // one whose width is not a whole number of bytes, or one past a cursor.
+    // Only where a swap survives the reversed-load shortcut, or where a fixed container
+    // encodes a little-endian field wider than a single byte.
     let needs_swap = plan.containers.iter().flat_map(|c| &c.fields).any(|field| {
         field.swap_bytes
             && field.width.fixed().is_none_or(|width| {
@@ -1686,43 +2029,29 @@ fn helpers(plan: &Plan) -> TokenStream {
         guard.swap_bytes
             && guard.bit_width > 8
             && (guard.bit_offset % 8 != 0 || guard.bit_width % 8 != 0)
-    });
+    }) || plan
+        .containers
+        .iter()
+        .filter(|c| c.bit_length.is_some() && !c.is_dynamic())
+        .flat_map(|c| &c.fields)
+        .any(|field| {
+            field_uses_encode_swap(field)
+                || (matches!(field.repr, Repr::Signed(IntegerCoding::TwosComplement))
+                    && unmasked_sign(field))
+        });
 
     let needs_cursor = plan.containers.iter().any(ContainerPlan::is_dynamic);
-    let cursor = if needs_cursor {
-        cursor_helpers()
-    } else {
-        quote!()
-    };
-    let half = if needs_half { half_helper() } else { quote!() };
-    let mil = if needs_mil { mil_helper() } else { quote!() };
-    let text = if needs_text { text_helper() } else { quote!() };
-    let terminated = if needs_terminator {
-        terminated_helper()
-    } else {
-        quote!()
-    };
-    let leading = if needs_leading {
-        leading_helper()
-    } else {
-        quote!()
-    };
-    let swap = if needs_swap { swap_helper() } else { quote!() };
-
-    // Only where a polynomial over an integral encoding actually appears: the helper is only
-    // reachable from that path, and an unused function in generated code is noise a reviewer
-    // has to rule out.
-    let power = if needs_power {
-        integer_power_helper()
-    } else {
-        quote!()
-    };
-    let powi = if needs_powi { powi_helper() } else { quote!() };
-    let spline = if needs_spline {
-        spline_helpers()
-    } else {
-        quote!()
-    };
+    let cursor = emit_if(needs_cursor, cursor_helpers);
+    let half = emit_if(needs_half, half_helper);
+    let mil = emit_if(needs_mil, mil_helper);
+    let text = emit_if(needs_text, text_helper);
+    let terminated = emit_if(needs_terminator, terminated_helper);
+    let leading = emit_if(needs_leading, leading_helper);
+    let swap = emit_if(needs_swap, swap_helper);
+    let power = emit_if(needs_power, integer_power_helper);
+    let powi = emit_if(needs_powi, powi_helper);
+    let spline = emit_if(needs_spline, spline_helpers);
+    let encode = encode_helpers(plan);
 
     quote! {
         #cursor
@@ -1735,7 +2064,149 @@ fn helpers(plan: &Plan) -> TokenStream {
         #powi
         #power
         #spline
+        #encode
     }
+}
+
+fn emit_if(needed: bool, build: fn() -> TokenStream) -> TokenStream {
+    if needed { build() } else { quote!() }
+}
+
+fn field_uses_encode_swap(field: &Field) -> bool {
+    field.swap_bytes && field.width.fixed().is_some_and(|width| width > 8)
+}
+
+/// Encoder helper functions, emitted only when a fixed container actually calls them.
+fn encode_helpers(plan: &Plan) -> TokenStream {
+    let fixed: Vec<&ContainerPlan> = plan
+        .containers
+        .iter()
+        .filter(|c| c.bit_length.is_some() && !c.is_dynamic())
+        .collect();
+    let fields: Vec<&Field> = fixed.iter().flat_map(|c| &c.fields).collect();
+
+    let needs_write_bits_be = fixed
+        .iter()
+        .flat_map(|c| &c.fixed)
+        .any(|entry| entry.bit_width > 0 && entry.bit_width <= 64)
+        || fields.iter().any(|field| {
+            !matches!(field.repr, Repr::Binary)
+                && !matches!(
+                    field.repr,
+                    Repr::Text {
+                        delimiter: TextDelimiter::WholeBuffer | TextDelimiter::TerminationChar(_),
+                        ..
+                    }
+                )
+        });
+    let needs_write_fixed_bits = fixed
+        .iter()
+        .flat_map(|c| &c.fixed)
+        .any(|entry| entry.bit_width > 64);
+
+    let write_bits = emit_if(needs_write_bits_be, write_bits_be_helper);
+    let write_fixed = emit_if(needs_write_fixed_bits, write_fixed_bits_helper);
+    let numeric = encode_numeric_helpers(&fields);
+    let data = encode_data_helpers(&fields);
+
+    quote! {
+        #write_bits
+        #write_fixed
+        #numeric
+        #data
+    }
+}
+
+fn encode_numeric_helpers(fields: &[&Field]) -> TokenStream {
+    let is_unsigned_like = |repr: &Repr| {
+        matches!(
+            repr,
+            Repr::Unsigned
+                | Repr::Bool
+                | Repr::Enumerated(_)
+                | Repr::Signed(IntegerCoding::Unsigned)
+        )
+    };
+    let needs_twos_unmasked = fields
+        .iter()
+        .any(|f| matches!(f.repr, Repr::Signed(IntegerCoding::TwosComplement)) && unmasked_sign(f));
+    let needs_unsigned_be = fields
+        .iter()
+        .any(|f| is_unsigned_like(&f.repr) && !field_uses_encode_swap(f));
+    let needs_unsigned_swapped = needs_twos_unmasked
+        || fields
+            .iter()
+            .any(|f| is_unsigned_like(&f.repr) && field_uses_encode_swap(f));
+    let needs_twos_be = fields.iter().any(|f| {
+        matches!(f.repr, Repr::Signed(IntegerCoding::TwosComplement))
+            && !unmasked_sign(f)
+            && !field_uses_encode_swap(f)
+    });
+    let needs_twos_swapped = fields.iter().any(|f| {
+        matches!(f.repr, Repr::Signed(IntegerCoding::TwosComplement))
+            && !unmasked_sign(f)
+            && field_uses_encode_swap(f)
+    });
+    let needs_sm_be = fields.iter().any(|f| {
+        matches!(f.repr, Repr::Signed(IntegerCoding::SignMagnitude)) && !field_uses_encode_swap(f)
+    });
+    let needs_sm_swapped = fields.iter().any(|f| {
+        matches!(f.repr, Repr::Signed(IntegerCoding::SignMagnitude)) && field_uses_encode_swap(f)
+    });
+    let needs_ones_be = fields.iter().any(|f| {
+        matches!(f.repr, Repr::Signed(IntegerCoding::OnesComplement)) && !field_uses_encode_swap(f)
+    });
+    let needs_ones_swapped = fields.iter().any(|f| {
+        matches!(f.repr, Repr::Signed(IntegerCoding::OnesComplement)) && field_uses_encode_swap(f)
+    });
+
+    let pieces = [
+        emit_if(needs_unsigned_be, write_unsigned_be_helper),
+        emit_if(needs_unsigned_swapped, write_unsigned_swapped_helper),
+        emit_if(needs_twos_be, write_twos_be_helper),
+        emit_if(needs_twos_swapped, write_twos_swapped_helper),
+        emit_if(needs_twos_unmasked, write_twos_swapped_unmasked_helper),
+        emit_if(needs_sm_be, write_sign_magnitude_be_helper),
+        emit_if(needs_sm_swapped, write_sign_magnitude_swapped_helper),
+        emit_if(needs_ones_be, write_ones_be_helper),
+        emit_if(needs_ones_swapped, write_ones_swapped_helper),
+    ];
+    quote! { #(#pieces)* }
+}
+
+fn encode_data_helpers(fields: &[&Field]) -> TokenStream {
+    let needs_bytes = fields
+        .iter()
+        .any(|f| matches!(f.repr, Repr::Binary | Repr::Text { .. }));
+    let needs_terminated = fields.iter().any(|f| {
+        matches!(
+            f.repr,
+            Repr::Text {
+                delimiter: TextDelimiter::TerminationChar(_),
+                ..
+            }
+        )
+    });
+    let needs_leading = fields.iter().any(|f| {
+        matches!(
+            f.repr,
+            Repr::Text {
+                delimiter: TextDelimiter::LeadingSize { .. },
+                ..
+            }
+        )
+    });
+    let needs_half = fields.iter().any(|f| f.repr == Repr::Float16);
+    let needs_mil = fields.iter().any(|f| f.repr == Repr::Mil1750a);
+
+    let pieces = [
+        emit_if(needs_bytes, write_bytes_helper),
+        emit_if(needs_terminated, write_text_terminated_helper),
+        emit_if(needs_leading, write_text_leading_helper),
+        emit_if(needs_half, encode_half_helper),
+        emit_if(needs_mil, encode_mil_helper),
+    ];
+    quote! { #(#pieces)* }
 }
 
 /// `base^exponent` as the reference computes it for an integral raw value.
@@ -2113,6 +2584,511 @@ fn half_helper() -> TokenStream {
                 _ => f32::from_bits(sign | ((exponent + 127 - 15) << 23) | (fraction << 13)),
             };
             f64::from(single)
+        }
+    }
+}
+
+fn write_bits_be_helper() -> TokenStream {
+    quote! {
+        /// Writes the low `width` bits of `value` big-endian at `bit_offset` in `buf`.
+        ///
+        /// Assumes the target bit range in `buf` has been zero-initialised and `value` has
+        /// no bits set above `width`.
+        #[inline]
+        fn write_bits_be(buf: &mut [u8], bit_offset: usize, width: u32, value: u64) {
+            if width == 0 {
+                return;
+            }
+            let first = bit_offset / 8;
+            let bit_in_byte = (bit_offset % 8) as u32;
+            let total = bit_in_byte + width;
+            let span = (total as usize).div_ceil(8);
+            let shift = (span as u32) * 8 - total;
+
+            if span <= 8 {
+                let bytes = (value << shift).to_be_bytes();
+                let src_start = 8 - span;
+                let mut i = 0;
+                while i < span {
+                    if let Some(slot) = buf.get_mut(first + i) {
+                        *slot |= bytes[src_start + i];
+                    }
+                    i += 1;
+                }
+            } else {
+                let bytes = (u128::from(value) << shift).to_be_bytes();
+                let src_start = 16 - span;
+                let mut i = 0;
+                while i < span {
+                    if let Some(slot) = buf.get_mut(first + i) {
+                        *slot |= bytes[src_start + i];
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
+}
+
+fn write_fixed_bits_helper() -> TokenStream {
+    quote! {
+        /// Writes `bit_width` bits from `right_aligned` (unused leading bits zeroed) at
+        /// `bit_offset` in `buf`.
+        fn write_fixed_bits(
+            buf: &mut [u8],
+            bit_offset: usize,
+            bit_width: u32,
+            right_aligned: &[u8],
+        ) {
+            let width = bit_width as usize;
+            let total_avail = right_aligned.len() * 8;
+            if width == 0 || width > total_avail {
+                return;
+            }
+            let start_bit = total_avail - width;
+            let mut i = 0;
+            while i < width {
+                let src_pos = start_bit + i;
+                let bit = (right_aligned[src_pos / 8] >> (7 - (src_pos % 8))) & 1;
+                if bit != 0 {
+                    let dst_pos = bit_offset + i;
+                    if let Some(slot) = buf.get_mut(dst_pos / 8) {
+                        *slot |= 1 << (7 - (dst_pos % 8));
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+}
+
+fn write_unsigned_be_helper() -> TokenStream {
+    quote! {
+        #[inline]
+        fn write_unsigned_be(
+            buf: &mut [u8],
+            bit_offset: usize,
+            width: u32,
+            value: u64,
+            field: &'static str,
+        ) -> Result<(), EncodeError> {
+            if width < 64 && value > ((1u64 << width) - 1) {
+                return Err(EncodeError::ValueOutOfRange { field });
+            }
+            write_bits_be(buf, bit_offset, width, value);
+            Ok(())
+        }
+    }
+}
+
+fn write_unsigned_swapped_helper() -> TokenStream {
+    quote! {
+        #[inline]
+        fn write_unsigned_swapped(
+            buf: &mut [u8],
+            bit_offset: usize,
+            width: u32,
+            value: u64,
+            field: &'static str,
+        ) -> Result<(), EncodeError> {
+            let byte_bits = width.div_ceil(8) * 8;
+            if byte_bits < 64 && value > ((1u64 << byte_bits) - 1) {
+                return Err(EncodeError::ValueOutOfRange { field });
+            }
+            let swapped = swap_byte_order(value, width);
+            if width < 64 && swapped > ((1u64 << width) - 1) {
+                return Err(EncodeError::ValueOutOfRange { field });
+            }
+            write_bits_be(buf, bit_offset, width, swapped);
+            Ok(())
+        }
+    }
+}
+
+fn write_twos_be_helper() -> TokenStream {
+    quote! {
+        #[inline]
+        fn write_twos_be(
+            buf: &mut [u8],
+            bit_offset: usize,
+            width: u32,
+            value: i64,
+            field: &'static str,
+        ) -> Result<(), EncodeError> {
+            let bits = if width >= 64 {
+                value as u64
+            } else {
+                let min = -(1i64 << (width - 1));
+                let max = (1i64 << (width - 1)) - 1;
+                if value < min || value > max {
+                    return Err(EncodeError::ValueOutOfRange { field });
+                }
+                (value as u64) & ((1u64 << width) - 1)
+            };
+            write_bits_be(buf, bit_offset, width, bits);
+            Ok(())
+        }
+    }
+}
+
+fn write_twos_swapped_helper() -> TokenStream {
+    quote! {
+        #[inline]
+        fn write_twos_swapped(
+            buf: &mut [u8],
+            bit_offset: usize,
+            width: u32,
+            value: i64,
+            field: &'static str,
+        ) -> Result<(), EncodeError> {
+            let bits = if width >= 64 {
+                value as u64
+            } else {
+                let min = -(1i64 << (width - 1));
+                let max = (1i64 << (width - 1)) - 1;
+                if value < min || value > max {
+                    return Err(EncodeError::ValueOutOfRange { field });
+                }
+                (value as u64) & ((1u64 << width) - 1)
+            };
+            write_bits_be(buf, bit_offset, width, swap_byte_order(bits, width));
+            Ok(())
+        }
+    }
+}
+
+fn write_twos_swapped_unmasked_helper() -> TokenStream {
+    quote! {
+        #[inline]
+        fn write_twos_swapped_unmasked(
+            buf: &mut [u8],
+            bit_offset: usize,
+            width: u32,
+            value: i64,
+            field: &'static str,
+        ) -> Result<(), EncodeError> {
+            let sign = 1u64 << (width - 1);
+            let magnitude = 1i64 << width;
+            let unswapped = if (value as u64) & sign == 0 {
+                value
+            } else {
+                match value.checked_add(magnitude) {
+                    Some(v) => v,
+                    None => return Err(EncodeError::ValueOutOfRange { field }),
+                }
+            };
+            if unswapped < 0 {
+                return Err(EncodeError::ValueOutOfRange { field });
+            }
+            write_unsigned_swapped(buf, bit_offset, width, unswapped as u64, field)
+        }
+    }
+}
+
+fn write_sign_magnitude_be_helper() -> TokenStream {
+    quote! {
+        #[inline]
+        fn write_sign_magnitude_be(
+            buf: &mut [u8],
+            bit_offset: usize,
+            width: u32,
+            value: i64,
+            field: &'static str,
+        ) -> Result<(), EncodeError> {
+            let sign_bit = 1u64 << (width - 1);
+            let mag_mask = sign_bit - 1;
+            let mag = value.unsigned_abs();
+            if mag > mag_mask {
+                return Err(EncodeError::ValueOutOfRange { field });
+            }
+            let bits = if value < 0 { sign_bit | mag } else { mag };
+            write_bits_be(buf, bit_offset, width, bits);
+            Ok(())
+        }
+    }
+}
+
+fn write_sign_magnitude_swapped_helper() -> TokenStream {
+    quote! {
+        #[inline]
+        fn write_sign_magnitude_swapped(
+            buf: &mut [u8],
+            bit_offset: usize,
+            width: u32,
+            value: i64,
+            field: &'static str,
+        ) -> Result<(), EncodeError> {
+            let sign_bit = 1u64 << (width - 1);
+            let mag_mask = sign_bit - 1;
+            let mag = value.unsigned_abs();
+            if mag > mag_mask {
+                return Err(EncodeError::ValueOutOfRange { field });
+            }
+            let bits = if value < 0 { sign_bit | mag } else { mag };
+            let swapped = swap_byte_order(bits, width);
+            if width < 64 && swapped > ((1u64 << width) - 1) {
+                return Err(EncodeError::ValueOutOfRange { field });
+            }
+            write_bits_be(buf, bit_offset, width, swapped);
+            Ok(())
+        }
+    }
+}
+
+fn write_ones_be_helper() -> TokenStream {
+    quote! {
+        #[inline]
+        fn write_ones_be(
+            buf: &mut [u8],
+            bit_offset: usize,
+            width: u32,
+            value: i64,
+            field: &'static str,
+        ) -> Result<(), EncodeError> {
+            let mag_mask = (1u64 << (width - 1)) - 1;
+            let mask = if width >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << width) - 1
+            };
+            let mag = value.unsigned_abs();
+            if mag > mag_mask {
+                return Err(EncodeError::ValueOutOfRange { field });
+            }
+            let bits = if value < 0 { (!mag) & mask } else { mag };
+            write_bits_be(buf, bit_offset, width, bits);
+            Ok(())
+        }
+    }
+}
+
+fn write_ones_swapped_helper() -> TokenStream {
+    quote! {
+        #[inline]
+        fn write_ones_swapped(
+            buf: &mut [u8],
+            bit_offset: usize,
+            width: u32,
+            value: i64,
+            field: &'static str,
+        ) -> Result<(), EncodeError> {
+            let mag_mask = (1u64 << (width - 1)) - 1;
+            let mask = if width >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << width) - 1
+            };
+            let mag = value.unsigned_abs();
+            if mag > mag_mask {
+                return Err(EncodeError::ValueOutOfRange { field });
+            }
+            let bits = if value < 0 { (!mag) & mask } else { mag };
+            let swapped = swap_byte_order(bits, width);
+            if width < 64 && swapped > mask {
+                return Err(EncodeError::ValueOutOfRange { field });
+            }
+            write_bits_be(buf, bit_offset, width, swapped);
+            Ok(())
+        }
+    }
+}
+
+fn write_bytes_helper() -> TokenStream {
+    quote! {
+        #[inline]
+        fn write_bytes(
+            buf: &mut [u8],
+            start: usize,
+            len: usize,
+            src: &[u8],
+            field: &'static str,
+        ) -> Result<(), EncodeError> {
+            if src.len() > len {
+                return Err(EncodeError::ValueOutOfRange { field });
+            }
+            if let Some(dst) = buf.get_mut(start..start + src.len()) {
+                dst.copy_from_slice(src);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn write_text_terminated_helper() -> TokenStream {
+    quote! {
+        #[inline]
+        fn write_text_terminated(
+            buf: &mut [u8],
+            start: usize,
+            len: usize,
+            text: &[u8],
+            terminator: &[u8],
+            field: &'static str,
+        ) -> Result<(), EncodeError> {
+            let needed = text.len().saturating_add(terminator.len());
+            if needed > len {
+                return Err(EncodeError::ValueOutOfRange { field });
+            }
+            if let Some(dst) = buf.get_mut(start..start + text.len()) {
+                dst.copy_from_slice(text);
+            }
+            if let Some(dst) = buf.get_mut(start + text.len()..start + needed) {
+                dst.copy_from_slice(terminator);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn write_text_leading_helper() -> TokenStream {
+    quote! {
+        #[inline]
+        fn write_text_leading(
+            buf: &mut [u8],
+            start: usize,
+            len: usize,
+            text: &[u8],
+            size_in_bits: u32,
+            field: &'static str,
+        ) -> Result<(), EncodeError> {
+            let prefix_bytes = (size_in_bits as usize).div_ceil(8);
+            let needed = prefix_bytes.saturating_add(text.len());
+            if needed > len {
+                return Err(EncodeError::ValueOutOfRange { field });
+            }
+            let text_bits = (text.len() as u64).saturating_mul(8);
+            let max_val = if size_in_bits >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << size_in_bits) - 1
+            };
+            if text_bits > max_val {
+                return Err(EncodeError::ValueOutOfRange { field });
+            }
+            write_bits_be(buf, start * 8, size_in_bits, text_bits);
+            if let Some(dst) = buf.get_mut(start + prefix_bytes..start + needed) {
+                dst.copy_from_slice(text);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn encode_half_helper() -> TokenStream {
+    quote! {
+        /// Encodes an `f64` to IEEE-754 binary16 with round-to-nearest-even.
+        #[inline]
+        fn f64_to_half(value: f64) -> u16 {
+            let bits = value.to_bits();
+            let sign = ((bits >> 48) & 0x8000) as u16;
+            let exp = ((bits >> 52) & 0x7FF) as i32;
+            let frac = bits & 0x000F_FFFF_FFFF_FFFF;
+
+            if exp == 0x7FF {
+                if frac == 0 {
+                    return sign | 0x7C00;
+                }
+                let payload = (frac >> 42) as u16;
+                return sign | 0x7C00 | if payload == 0 { 1 } else { payload };
+            }
+
+            let unbiased = exp - 1023;
+            if unbiased > 15 {
+                return sign | 0x7C00;
+            }
+            if unbiased >= -14 {
+                let half_exp = (unbiased + 15) as u64;
+                let half_frac = frac >> 42;
+                let round_bit = 1u64 << 41;
+                let rem = frac & ((1u64 << 42) - 1);
+                let round_up = u64::from(
+                    rem > round_bit || (rem == round_bit && (half_frac & 1) != 0),
+                );
+                return sign | (((half_exp << 10) + half_frac + round_up) as u16);
+            }
+            if unbiased >= -24 {
+                let sig = (1u64 << 52) | frac;
+                let shift = (-14 - unbiased + 42) as u32;
+                let half_frac = sig >> shift;
+                let round_bit = 1u64 << (shift - 1);
+                let rem = sig & ((1u64 << shift) - 1);
+                let round_up = u64::from(
+                    rem > round_bit || (rem == round_bit && (half_frac & 1) != 0),
+                );
+                return sign | ((half_frac + round_up) as u16);
+            }
+            if unbiased == -25 && frac != 0 {
+                return sign | 1;
+            }
+            sign
+        }
+    }
+}
+
+fn encode_mil_helper() -> TokenStream {
+    quote! {
+        /// Encodes an `f64` into a 32-bit MIL-STD-1750A word (24-bit two's-complement
+        /// mantissa in the top 24 bits, 8-bit two's-complement exponent in the bottom 8 bits).
+        #[inline]
+        fn f64_to_mil_std_1750a(value: f64) -> u64 {
+            if value == 0.0 || value.is_nan() {
+                return 0;
+            }
+            if value.is_infinite() {
+                return if value.is_sign_negative() {
+                    0x8000_007F
+                } else {
+                    0x7FFF_FF7F
+                };
+            }
+
+            let bits = value.to_bits();
+            let negative = (bits >> 63) != 0;
+            let ieee_exp = ((bits >> 52) & 0x7FF) as i32;
+            if ieee_exp == 0 {
+                return 0;
+            }
+            let sig = (1u64 << 52) | (bits & 0x000F_FFFF_FFFF_FFFF);
+            let e = ieee_exp - 1023;
+
+            let (mut mantissa, mut exp): (i32, i32) = if negative && sig == (1u64 << 52) {
+                (-0x0080_0000, e)
+            } else {
+                let q = sig >> 30;
+                let rem = sig & ((1u64 << 30) - 1);
+                let half = 1u64 << 29;
+                let rounded = if rem > half || (rem == half && (q & 1) != 0) {
+                    q + 1
+                } else {
+                    q
+                };
+                if negative {
+                    (-(rounded as i32), e + 1)
+                } else if rounded >= 0x0080_0000 {
+                    (0x0040_0000, e + 2)
+                } else {
+                    (rounded as i32, e + 1)
+                }
+            };
+
+            if exp > 127 {
+                return if negative { 0x8000_007F } else { 0x7FFF_FF7F };
+            }
+            if exp < -128 {
+                let shift = (-128 - exp) as u32;
+                if shift >= 24 {
+                    return 0;
+                }
+                mantissa >>= shift;
+                exp = -128;
+                if mantissa == 0 {
+                    return 0;
+                }
+            }
+
+            let m_bits = (mantissa as u32) & 0x00FF_FFFF;
+            let e_bits = (exp as u32) & 0xFF;
+            u64::from((m_bits << 8) | e_bits)
         }
     }
 }

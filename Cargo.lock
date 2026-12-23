@@ -1518,6 +1518,7 @@ dependencies = [
  "xtce-codegen",
  "xtce-decode",
  "xtce-model",
+ "xtce-pus",
 ]
 
 [[package]]
