@@ -231,19 +231,28 @@ fn process_datagram<W: Write + ?Sized>(
 
             format_packet_json(&packet, stats.packets, crc_ok, json_buf);
             stats.packets += 1;
-
-            if let Some(writer) = out.as_deref_mut() {
-                writer.write_all(json_buf.as_bytes())?;
-                writer.write_all(b"\n")?;
-                writer.flush()?;
-            }
-            if let Some(hub) = ws_hub {
-                encode_ws_text_frame(json_buf.as_bytes(), ws_frame_buf);
-                hub.broadcast(ws_frame_buf);
-            }
+            emit_packet_outputs(json_buf, ws_frame_buf, out.as_deref_mut(), ws_hub)?;
         } else {
             stats.decode_errors += 1;
         }
+    }
+    Ok(())
+}
+
+fn emit_packet_outputs<W: Write + ?Sized>(
+    json_buf: &mut String,
+    ws_frame_buf: &mut Vec<u8>,
+    out: Option<&mut W>,
+    ws_hub: Option<&WsHub>,
+) -> std::io::Result<()> {
+    if let Some(hub) = ws_hub {
+        encode_ws_text_frame(json_buf.as_bytes(), ws_frame_buf);
+        hub.broadcast(ws_frame_buf);
+    }
+    if let Some(writer) = out {
+        json_buf.push('\n');
+        writer.write_all(json_buf.as_bytes())?;
+        writer.flush()?;
     }
     Ok(())
 }
@@ -279,27 +288,41 @@ pub fn format_packet_json(
         push_json_escaped(out, name);
         out.push_str("\":");
         push_eng_json(out, &value.eng);
-
-        if let Some(ty) = db.type_of(value.parameter)
-            && let TypeKind::AbsoluteTime {
-                epoch: Some(epoch_id),
-                ..
-            } = ty.kind
-            && let Some(secs) = value.eng.as_f64()
-        {
-            let checkpoint = out.len();
-            out.push_str(",\"");
-            push_json_escaped(out, name);
-            out.push_str("_utc\":\"");
-            if xtce_decode::time::write_absolute_time_utc(out, db.name(epoch_id), secs) {
-                out.push('"');
-            } else {
-                out.truncate(checkpoint);
-            }
-        }
+        append_utc_field(db, value.parameter, name, &value.eng, out);
     }
 
     out.push_str("}}");
+}
+
+fn append_utc_field(
+    db: &XtceDb,
+    parameter: xtce_model::ParamId,
+    name: &str,
+    eng: &EngValue<'_, '_>,
+    out: &mut String,
+) {
+    let Some(ty) = db.type_of(parameter) else {
+        return;
+    };
+    let TypeKind::AbsoluteTime {
+        epoch: Some(epoch_id),
+        ..
+    } = ty.kind
+    else {
+        return;
+    };
+    let Some(secs) = eng.as_f64() else {
+        return;
+    };
+    let checkpoint = out.len();
+    out.push_str(",\"");
+    push_json_escaped(out, name);
+    out.push_str("_utc\":\"");
+    if xtce_decode::time::write_absolute_time_utc(out, db.name(epoch_id), secs) {
+        out.push('"');
+    } else {
+        out.truncate(checkpoint);
+    }
 }
 
 fn push_eng_json(out: &mut String, value: &EngValue<'_, '_>) {
@@ -440,10 +463,10 @@ fn handle_ws_upgrade(mut stream: TcpStream, clients: &Mutex<Vec<TcpStream>>) {
 
     // Hold the client list lock across writing the 101 response and registering the socket so
     // any broadcast triggered immediately after the client receives 101 is guaranteed to see it.
-    if let Ok(mut guard) = clients.lock()
-        && stream.write_all(response.as_bytes()).is_ok()
-        && stream.flush().is_ok()
-    {
+    let Ok(mut guard) = clients.lock() else {
+        return;
+    };
+    if stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok() {
         guard.push(stream);
     }
 }
@@ -453,13 +476,15 @@ fn extract_ws_key(http_request: &str) -> Option<&str> {
         if line.is_empty() {
             break;
         }
-        if let Some((name, value)) = line.split_once(':')
-            && name.trim().eq_ignore_ascii_case("sec-websocket-key")
-        {
-            let trimmed = value.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed);
-            }
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("sec-websocket-key") {
+            continue;
+        }
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
         }
     }
     None
