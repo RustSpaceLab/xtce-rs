@@ -73,8 +73,12 @@ $ xtce lsp
 # 12. Live UDP -> XTCE -> WebSocket (RFC 6455) / JSONL telemetry bridge for FlatSat & OpenMCT
 $ xtce listen ecss_pus.xml --udp 127.0.0.1:5006 --ws 127.0.0.1:8080
 
-# 13. Import an OpenC3 COSMOS telemetry definition (.txt) into OMG XTCE 1.2 XML
+# 13. Import an OpenC3 COSMOS telemetry definition (.txt) or NASA F Prime dictionary (.json) into OMG XTCE 1.2 XML
 $ xtce import --from cosmos cmd_tlm.txt -o mission.xml
+$ xtce import --from fprime deployment.json -o mission.xml
+
+# 14. Reassemble CCSDS 732.0-B-4 AOS Transfer Frames (with optional Insert Zone, OCF, FECF, VCID)
+$ xtce decode mission.xml aos.dat --aos-frame-len 1024 --aos-fecf --aos-vcid 1 --format parquet -o aos.parquet
 ```
 
 Part of [RustSpaceLab/xtce-rs](https://github.com/RustSpaceLab/xtce-rs).
