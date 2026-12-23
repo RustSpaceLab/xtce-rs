@@ -1,0 +1,48 @@
+# Standalone workspace on purpose so `cargo build --workspace` never pulls in libfuzzer-sys
+# and keeps MSRV 1.85 building with zero extra dependencies. Run with `cargo +nightly fuzz run`.
+[workspace]
+
+[package]
+name = "xtce-fuzz"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+xtce-model = { path = "../crates/xtce-model" }
+xtce-decode = { path = "../crates/xtce-decode" }
+xtce-pus = { path = "../crates/xtce-pus" }
+
+[[bin]]
+name = "fuzz_xtce_xml"
+path = "fuzz_targets/fuzz_xtce_xml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_decode_packets"
+path = "fuzz_targets/fuzz_decode_packets.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_tm_frames"
+path = "fuzz_targets/fuzz_tm_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_pus_cltu"
+path = "fuzz_targets/fuzz_pus_cltu.rs"
+test = false
+doc = false
+bench = false
