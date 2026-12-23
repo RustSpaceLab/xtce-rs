@@ -26,8 +26,11 @@ use std::alloc::{Layout, alloc, dealloc};
 use std::cell::RefCell;
 use std::fmt::Write as _;
 
+use xtce_decode::tm_frame::{
+    TM_FECF_LEN, TM_PRIMARY_HEADER_LEN, TmFrameConfig, TmFrameError, TmFrameReassembler,
+};
 use xtce_decode::{DecodeError, Decoder, PacketIter, SpacePacketBytes};
-use xtce_model::{TypeKind, XtceDb};
+use xtce_model::{AlarmLevel, TypeKind, XtceDb};
 use xtce_pus::{
     AckFlags, CucTimestamp, MAX_HIL_FRAME_LEN, ObcHousekeeping, PusHeader, PusPacket, PusResponder,
     TcParams, TmParams, build_auth_trailer, crc16_ccitt, encode_tc, encode_tm, verify_crc16_ccitt,
@@ -166,6 +169,62 @@ pub unsafe extern "C" fn wasm_decode_xtce_and_packets(
     }
 }
 
+/// Reassembles fixed-length CCSDS 132.0-B-3 TM Transfer Frames into CCSDS 133.0-B-2 Space
+/// Packets directly in WebAssembly linear memory, decodes them against an XTCE 1.2 XML
+/// definition, and writes the complete JSON report into the result buffer.
+///
+/// Pass `vcid_filter < 0` to accept all Virtual Channels (`0..=7`), or `0..=7` to filter
+/// reassembly to a single Virtual Channel. Set `has_fecf != 0` when each transfer frame carries
+/// a trailing 2-byte CRC-16-CCITT Frame Error Control Field.
+///
+/// Returns `0` on success, or `1` on fatal error.
+///
+/// # Safety
+///
+/// `xml_ptr` and `frames_ptr` must point to valid byte slices of lengths `xml_len` and
+/// `frames_len` in linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wasm_decode_tm_frames(
+    xml_ptr: *const u8,
+    xml_len: usize,
+    frames_ptr: *const u8,
+    frames_len: usize,
+    frame_length: usize,
+    has_fecf: u32,
+    vcid_filter: i32,
+    max_packets: usize,
+) -> i32 {
+    if xml_ptr.is_null() || xml_len == 0 {
+        return store_json_error("empty XTCE XML buffer");
+    }
+    if frames_ptr.is_null() || frames_len == 0 {
+        return store_json_error("empty TM transfer frame buffer");
+    }
+    // SAFETY: Caller guarantees both slices are valid in linear memory.
+    let xml_bytes = unsafe { std::slice::from_raw_parts(xml_ptr, xml_len) };
+    // SAFETY: Caller guarantees both slices are valid in linear memory.
+    let frames_bytes = unsafe { std::slice::from_raw_parts(frames_ptr, frames_len) };
+    let Ok(xml_str) = std::str::from_utf8(xml_bytes) else {
+        return store_json_error("XTCE XML is not valid UTF-8");
+    };
+
+    let limit = if max_packets == 0 { 500 } else { max_packets };
+    match decode_tm_frames_to_json(
+        xml_str,
+        frames_bytes,
+        frame_length,
+        has_fecf != 0,
+        vcid_filter,
+        limit,
+    ) {
+        Ok(json) => {
+            store_result(json.into_bytes());
+            0
+        }
+        Err(err) => store_json_error(&err),
+    }
+}
+
 /// Generates a deterministic CCSDS / ECSS-E-ST-70-41C (PUS-C) binary stream (or `.pcap` capture
 /// when `as_pcap != 0`) directly in WebAssembly memory and stores the bytes in the result buffer.
 ///
@@ -195,8 +254,7 @@ pub extern "C" fn wasm_generate_pus_stream(
     0
 }
 
-fn push_json_str(out: &mut String, s: &str) {
-    out.push('"');
+fn push_json_escaped(out: &mut String, s: &str) {
     for ch in s.chars() {
         match ch {
             '"' => out.push_str("\\\""),
@@ -210,7 +268,21 @@ fn push_json_str(out: &mut String, s: &str) {
             c => out.push(c),
         }
     }
+}
+
+fn push_json_str(out: &mut String, s: &str) {
     out.push('"');
+    push_json_escaped(out, s);
+    out.push('"');
+}
+
+struct JsonEscapingWriter<'a>(&'a mut String);
+
+impl std::fmt::Write for JsonEscapingWriter<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        push_json_escaped(self.0, s);
+        Ok(())
+    }
 }
 
 fn type_kind_label(kind: &TypeKind) -> &'static str {
@@ -426,12 +498,148 @@ pub fn extract_packets_if_pcap(bytes: &[u8]) -> (bool, Vec<u8>) {
     (true, out)
 }
 
+struct PacketMeta {
+    index: usize,
+    apid: u16,
+    seq_count: u16,
+    pkt_type: u8,
+    crc_ok: bool,
+    crc_val: u16,
+    pus_info: Option<(&'static str, u8, u8, u32)>,
+}
+
+struct PacketBatchAccumulator<'db> {
+    total_packets: usize,
+    decoded_packets: usize,
+    unrecognized_packets: usize,
+    failed_packets: usize,
+    crc_valid_packets: usize,
+    payload_bytes: usize,
+    max_packets: usize,
+    container_counts: Vec<(&'db str, usize)>,
+    packets_json: String,
+    first_pkt_entry: bool,
+}
+
+impl<'db> PacketBatchAccumulator<'db> {
+    fn new(max_packets: usize) -> Self {
+        let mut packets_json = String::with_capacity(16_384);
+        packets_json.push('[');
+        Self {
+            total_packets: 0,
+            decoded_packets: 0,
+            unrecognized_packets: 0,
+            failed_packets: 0,
+            crc_valid_packets: 0,
+            payload_bytes: 0,
+            max_packets,
+            container_counts: Vec::new(),
+            packets_json,
+            first_pkt_entry: true,
+        }
+    }
+
+    fn process_packet(&mut self, db: &'db XtceDb, decoder: &Decoder<'db>, raw: &[u8]) {
+        self.total_packets += 1;
+        self.payload_bytes += raw.len();
+
+        let sp = SpacePacketBytes::new(raw);
+        let crc_ok = raw.len() >= 8 && verify_crc16_ccitt(raw);
+        if crc_ok {
+            self.crc_valid_packets += 1;
+        }
+        let crc_val = if raw.len() >= 2 {
+            u16::from_be_bytes([raw[raw.len() - 2], raw[raw.len() - 1]])
+        } else {
+            0
+        };
+        let pus_info = PusPacket::parse(raw).ok().map(|p| match p.header {
+            PusHeader::Telemetry {
+                service,
+                subtype,
+                timestamp,
+                ..
+            } => ("TM", service, subtype, timestamp.coarse_seconds),
+            PusHeader::Telecommand {
+                service, subtype, ..
+            } => ("TC", service, subtype, 0),
+        });
+
+        let meta = PacketMeta {
+            index: self.total_packets - 1,
+            apid: sp.apid(),
+            seq_count: sp.sequence_count(),
+            pkt_type: sp.packet_type(),
+            crc_ok,
+            crc_val,
+            pus_info,
+        };
+
+        match decoder.decode(raw) {
+            Ok(decoded) => {
+                self.decoded_packets += 1;
+                let cname = db
+                    .container(decoded.container())
+                    .map_or("?", |c| db.name(c.name));
+                if let Some(entry) = self.container_counts.iter_mut().find(|(n, _)| *n == cname) {
+                    entry.1 += 1;
+                } else {
+                    self.container_counts.push((cname, 1));
+                }
+
+                if self.total_packets <= self.max_packets {
+                    if !self.first_pkt_entry {
+                        self.packets_json.push(',');
+                    }
+                    self.first_pkt_entry = false;
+                    append_decoded_packet_json(
+                        &mut self.packets_json,
+                        db,
+                        cname,
+                        &meta,
+                        raw,
+                        &decoded,
+                    );
+                }
+            }
+            Err(DecodeError::UnrecognizedPacket { container, .. }) => {
+                self.unrecognized_packets += 1;
+                if self.total_packets <= self.max_packets {
+                    if !self.first_pkt_entry {
+                        self.packets_json.push(',');
+                    }
+                    self.first_pkt_entry = false;
+                    append_unrecognized_packet_json(
+                        &mut self.packets_json,
+                        &container,
+                        &meta,
+                        raw.len(),
+                    );
+                }
+            }
+            Err(err) => {
+                self.failed_packets += 1;
+                if self.total_packets <= self.max_packets {
+                    if !self.first_pkt_entry {
+                        self.packets_json.push(',');
+                    }
+                    self.first_pkt_entry = false;
+                    append_decode_error_json(&mut self.packets_json, &err, &meta, raw.len());
+                }
+            }
+        }
+    }
+
+    fn finish_packets_json(&mut self) {
+        self.packets_json.push(']');
+    }
+}
+
 /// Decodes a packet stream (raw CCSDS or `.pcap`) against an XTCE 1.2 XML string and returns JSON.
 ///
 /// # Errors
 ///
 /// Returns an error string if the XTCE XML cannot be parsed or has no root container.
-#[allow(clippy::too_many_lines)]
 pub fn decode_xtce_and_packets_to_json(
     xml_str: &str,
     pkt_bytes: &[u8],
@@ -449,174 +657,155 @@ pub fn decode_xtce_and_packets_to_json(
         .first()
         .map_or("Unknown", |ss| db.name(ss.name));
 
-    let mut total_packets = 0usize;
-    let mut decoded_packets = 0usize;
-    let mut unrecognized_packets = 0usize;
-    let mut failed_packets = 0usize;
-    let mut crc_valid_packets = 0usize;
-    let mut payload_bytes = 0usize;
-    let mut container_counts: Vec<(&str, usize)> = Vec::new();
-
-    let mut packets_json = String::with_capacity(16_384);
-    packets_json.push('[');
-    let mut first_pkt_entry = true;
+    let mut acc = PacketBatchAccumulator::new(max_packets);
 
     for framed_res in PacketIter::new(stream, 0) {
         let Ok(framed) = framed_res else {
-            failed_packets += 1;
+            acc.failed_packets += 1;
             break;
         };
-        let raw = framed.bytes();
-        total_packets += 1;
-        payload_bytes += raw.len();
-
-        let sp = SpacePacketBytes::new(raw);
-        let apid = sp.apid();
-        let seq_count = sp.sequence_count();
-        let pkt_type = sp.packet_type();
-        let crc_ok = raw.len() >= 8 && verify_crc16_ccitt(raw);
-        if crc_ok {
-            crc_valid_packets += 1;
-        }
-        let crc_val = if raw.len() >= 2 {
-            u16::from_be_bytes([raw[raw.len() - 2], raw[raw.len() - 1]])
-        } else {
-            0
-        };
-
-        let pus_info = PusPacket::parse(raw).ok().map(|p| match p.header {
-            PusHeader::Telemetry {
-                service,
-                subtype,
-                timestamp,
-                ..
-            } => ("TM", service, subtype, timestamp.coarse_seconds),
-            PusHeader::Telecommand {
-                service, subtype, ..
-            } => ("TC", service, subtype, 0),
-        });
-
-        match decoder.decode(raw) {
-            Ok(decoded) => {
-                decoded_packets += 1;
-                let cname = db
-                    .container(decoded.container())
-                    .map_or("?", |c| db.name(c.name));
-                if let Some(entry) = container_counts.iter_mut().find(|(n, _)| *n == cname) {
-                    entry.1 += 1;
-                } else {
-                    container_counts.push((cname, 1));
-                }
-
-                if total_packets <= max_packets {
-                    if !first_pkt_entry {
-                        packets_json.push(',');
-                    }
-                    first_pkt_entry = false;
-
-                    let _ = write!(
-                        packets_json,
-                        "{{\"index\":{},\"status\":\"decoded\",\"container\":",
-                        total_packets - 1
-                    );
-                    push_json_str(&mut packets_json, cname);
-                    let _ = write!(
-                        packets_json,
-                        ",\"apid\":\"0x{apid:03X}\",\"apid_num\":{apid},\"seq_count\":{seq_count},\"direction\":\"{}\",\"length\":{},\"bits_consumed\":{},\"trailing_bits\":{},\"crc_ok\":{},\"crc_hex\":\"0x{crc_val:04X}\"",
-                        if pkt_type == 1 { "TC" } else { "TM" },
-                        raw.len(),
-                        decoded.bits_consumed(),
-                        decoded.trailing_bits(),
-                        crc_ok
-                    );
-
-                    if let Some((dir, st, sub, coarse_s)) = pus_info {
-                        let _ = write!(
-                            packets_json,
-                            ",\"pus_label\":\"{dir}[{st},{sub}]\",\"pus_service\":{st},\"pus_subtype\":{sub},\"cuc_coarse_s\":{coarse_s}"
-                        );
-                    } else {
-                        packets_json.push_str(",\"pus_label\":null");
-                    }
-
-                    packets_json.push_str(",\"hex_preview\":\"");
-                    for (bi, b) in raw.iter().take(28).enumerate() {
-                        if bi > 0 {
-                            packets_json.push(' ');
-                        }
-                        let _ = write!(packets_json, "{b:02X}");
-                    }
-                    if raw.len() > 28 {
-                        packets_json.push_str(" ...");
-                    }
-                    packets_json.push('"');
-
-                    packets_json.push_str(",\"parameters\":[");
-                    for (pi, (pname, pval)) in decoded.iter_named().enumerate() {
-                        if pi > 0 {
-                            packets_json.push(',');
-                        }
-                        let unit_str = db
-                            .type_of(pval.parameter)
-                            .and_then(|ty| ty.units.first())
-                            .map_or("", |uid| db.name(*uid));
-                        append_decoded_param_json(&mut packets_json, pname, pval, unit_str);
-                    }
-                    packets_json.push_str("]}");
-                }
-            }
-            Err(DecodeError::UnrecognizedPacket { container, .. }) => {
-                unrecognized_packets += 1;
-                if total_packets <= max_packets {
-                    if !first_pkt_entry {
-                        packets_json.push(',');
-                    }
-                    first_pkt_entry = false;
-                    let _ = write!(
-                        packets_json,
-                        "{{\"index\":{},\"status\":\"unrecognized\",\"container\":",
-                        total_packets - 1
-                    );
-                    push_json_str(&mut packets_json, &container);
-                    let _ = write!(
-                        packets_json,
-                        ",\"apid\":\"0x{apid:03X}\",\"apid_num\":{apid},\"seq_count\":{seq_count},\"direction\":\"{}\",\"length\":{},\"crc_ok\":{},\"crc_hex\":\"0x{crc_val:04X}\",\"parameters\":[]}}",
-                        if pkt_type == 1 { "TC" } else { "TM" },
-                        raw.len(),
-                        crc_ok
-                    );
-                }
-            }
-            Err(err) => {
-                failed_packets += 1;
-                if total_packets <= max_packets {
-                    if !first_pkt_entry {
-                        packets_json.push(',');
-                    }
-                    first_pkt_entry = false;
-                    append_decode_error_json(
-                        &mut packets_json,
-                        total_packets - 1,
-                        &err,
-                        apid,
-                        seq_count,
-                        raw.len(),
-                        crc_ok,
-                    );
-                }
-            }
-        }
+        acc.process_packet(&db, &decoder, framed.bytes());
     }
-    packets_json.push(']');
+    acc.finish_packets_json();
 
-    let mut out = String::with_capacity(packets_json.len() + 1024);
+    let mut out = String::with_capacity(acc.packets_json.len() + 1024);
     out.push_str("{\"ok\":true,\"root_space_system\":");
     push_json_str(&mut out, root_name);
     let _ = write!(
         out,
-        ",\"is_pcap\":{is_pcap},\"input_bytes\":{},\"stream_bytes\":{payload_bytes},\"total_packets\":{total_packets},\"decoded_packets\":{decoded_packets},\"unrecognized_packets\":{unrecognized_packets},\"failed_packets\":{failed_packets},\"crc_valid_packets\":{crc_valid_packets}",
-        pkt_bytes.len()
+        ",\"is_pcap\":{is_pcap},\"input_bytes\":{},\"stream_bytes\":{},\"total_packets\":{},\"decoded_packets\":{},\"unrecognized_packets\":{},\"failed_packets\":{},\"crc_valid_packets\":{}",
+        pkt_bytes.len(),
+        acc.payload_bytes,
+        acc.total_packets,
+        acc.decoded_packets,
+        acc.unrecognized_packets,
+        acc.failed_packets,
+        acc.crc_valid_packets
     );
+    append_db_stats_json(&mut out, &stats);
+    append_container_distribution_json(&mut out, &acc.container_counts);
+    out.push_str(",\"packets\":");
+    out.push_str(&acc.packets_json);
+    out.push('}');
+
+    Ok(out)
+}
+
+/// Reassembles fixed-length CCSDS 132.0-B-3 TM Transfer Frames into CCSDS 133.0-B-2 Space
+/// Packets and decodes them against an XTCE 1.2 XML definition, returning a JSON report.
+///
+/// `vcid_filter < 0` accepts all Virtual Channels (`0..=7`); values `0..=7` filter packet
+/// reassembly to that single Virtual Channel.
+///
+/// # Errors
+///
+/// Returns an error string if `vcid_filter > 7`, `frame_length` is smaller than the minimum
+/// valid TM transfer frame length, or the XTCE XML cannot be parsed / has no root container.
+pub fn decode_tm_frames_to_json(
+    xml_str: &str,
+    frames_bytes: &[u8],
+    frame_length: usize,
+    has_fecf: bool,
+    vcid_filter: i32,
+    max_packets: usize,
+) -> Result<String, String> {
+    let virtual_channel = if vcid_filter < 0 {
+        None
+    } else if vcid_filter <= 7 {
+        Some(vcid_filter as u8)
+    } else {
+        return Err(format!(
+            "invalid VCID filter {vcid_filter} (expected < 0 for all or 0..=7)"
+        ));
+    };
+
+    let min_frame_len = TM_PRIMARY_HEADER_LEN + if has_fecf { TM_FECF_LEN } else { 0 };
+    if frame_length < min_frame_len {
+        return Err(format!(
+            "TM transfer frame length {frame_length} is below minimum {min_frame_len} byte(s)"
+        ));
+    }
+
+    let db = XtceDb::from_xml(xml_str).map_err(|e| e.to_string())?;
+    let stats = db.stats();
+    let decoder = Decoder::new(&db).map_err(|e| e.to_string())?;
+
+    let root_name = db
+        .space_systems()
+        .first()
+        .map_or("Unknown", |ss| db.name(ss.name));
+
+    let mut reassembler = TmFrameReassembler::new(TmFrameConfig {
+        frame_length,
+        has_fecf,
+        virtual_channel,
+    });
+
+    let mut frames_processed = 0usize;
+    let mut fecf_errors = 0usize;
+    let mut frame_errors = 0usize;
+    let mut vcid_counts = [0usize; 8];
+    let mut acc = PacketBatchAccumulator::new(max_packets);
+
+    let chunks = frames_bytes.chunks_exact(frame_length);
+    let trailing_bytes = chunks.remainder().len();
+
+    for chunk in chunks {
+        frames_processed += 1;
+        match reassembler.push_frame_with(chunk, |packet_bytes| {
+            acc.process_packet(&db, &decoder, packet_bytes);
+        }) {
+            Ok(header) => {
+                vcid_counts[usize::from(header.virtual_channel_id)] += 1;
+            }
+            Err(TmFrameError::FecfMismatch { .. }) => {
+                fecf_errors += 1;
+            }
+            Err(_) => {
+                frame_errors += 1;
+            }
+        }
+    }
+    acc.finish_packets_json();
+
+    let mut out = String::with_capacity(acc.packets_json.len() + 1024);
+    out.push_str("{\"ok\":true,\"root_space_system\":");
+    push_json_str(&mut out, root_name);
+    let _ = write!(
+        out,
+        ",\"frame_length\":{frame_length},\"has_fecf\":{has_fecf},\"vcid_filter\":"
+    );
+    if let Some(vcid) = virtual_channel {
+        let _ = write!(out, "{vcid}");
+    } else {
+        out.push_str("null");
+    }
+    let _ = write!(
+        out,
+        ",\"input_bytes\":{},\"trailing_bytes\":{trailing_bytes},\"frames_processed\":{frames_processed},\"fecf_errors\":{fecf_errors},\"frame_errors\":{frame_errors},\"vcid_counts\":",
+        frames_bytes.len()
+    );
+    append_vcid_counts_json(&mut out, &vcid_counts);
+    let _ = write!(
+        out,
+        ",\"packets_reassembled\":{},\"decoded_packets\":{},\"unrecognized_packets\":{},\"failed_packets\":{},\"crc_valid_packets\":{},\"stream_bytes\":{}",
+        acc.total_packets,
+        acc.decoded_packets,
+        acc.unrecognized_packets,
+        acc.failed_packets,
+        acc.crc_valid_packets,
+        acc.payload_bytes
+    );
+    append_db_stats_json(&mut out, &stats);
+    append_container_distribution_json(&mut out, &acc.container_counts);
+    out.push_str(",\"packets\":");
+    out.push_str(&acc.packets_json);
+    out.push('}');
+
+    Ok(out)
+}
+
+fn append_db_stats_json(out: &mut String, stats: &xtce_model::Stats) {
     let _ = write!(
         out,
         ",\"db_stats\":{{\"space_systems\":{},\"parameters\":{},\"parameter_types\":{},\"containers\":{},\"meta_commands\":{},\"unsupported\":{}}}",
@@ -627,60 +816,167 @@ pub fn decode_xtce_and_packets_to_json(
         stats.meta_commands,
         stats.unsupported
     );
+}
 
+fn append_container_distribution_json(out: &mut String, container_counts: &[(&str, usize)]) {
     out.push_str(",\"container_distribution\":[");
     for (i, (cname, ccount)) in container_counts.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
         out.push_str("{\"container\":");
-        push_json_str(&mut out, cname);
+        push_json_str(out, cname);
         let _ = write!(out, ",\"count\":{ccount}}}");
     }
     out.push(']');
+}
 
-    out.push_str(",\"packets\":");
-    out.push_str(&packets_json);
+fn append_vcid_counts_json(out: &mut String, vcid_counts: &[usize; 8]) {
+    out.push('{');
+    let mut first = true;
+    for (vcid, &count) in vcid_counts.iter().enumerate() {
+        if count > 0 {
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            let _ = write!(out, "\"{vcid}\":{count}");
+        }
+    }
     out.push('}');
+}
 
-    Ok(out)
+fn append_decoded_packet_json(
+    out: &mut String,
+    db: &XtceDb,
+    cname: &str,
+    meta: &PacketMeta,
+    raw: &[u8],
+    decoded: &xtce_decode::DecodedPacket<'_, '_>,
+) {
+    let max_alarm = decoded
+        .values()
+        .iter()
+        .map(|pval| pval.alarm_level(db))
+        .max()
+        .unwrap_or(AlarmLevel::Normal);
+
+    let _ = write!(
+        out,
+        "{{\"index\":{},\"status\":\"decoded\",\"container\":",
+        meta.index
+    );
+    push_json_str(out, cname);
+    let _ = write!(
+        out,
+        ",\"apid\":\"0x{:03X}\",\"apid_num\":{},\"seq_count\":{},\"direction\":\"{}\",\"length\":{},\"bits_consumed\":{},\"trailing_bits\":{},\"crc_ok\":{},\"crc_hex\":\"0x{:04X}\",\"max_alarm\":\"{}\"",
+        meta.apid,
+        meta.apid,
+        meta.seq_count,
+        if meta.pkt_type == 1 { "TC" } else { "TM" },
+        raw.len(),
+        decoded.bits_consumed(),
+        decoded.trailing_bits(),
+        meta.crc_ok,
+        meta.crc_val,
+        max_alarm.label()
+    );
+
+    if let Some((dir, st, sub, coarse_s)) = meta.pus_info {
+        let _ = write!(
+            out,
+            ",\"pus_label\":\"{dir}[{st},{sub}]\",\"pus_service\":{st},\"pus_subtype\":{sub},\"cuc_coarse_s\":{coarse_s}"
+        );
+    } else {
+        out.push_str(",\"pus_label\":null");
+    }
+
+    out.push_str(",\"hex_preview\":\"");
+    for (bi, b) in raw.iter().take(28).enumerate() {
+        if bi > 0 {
+            out.push(' ');
+        }
+        let _ = write!(out, "{b:02X}");
+    }
+    if raw.len() > 28 {
+        out.push_str(" ...");
+    }
+    out.push('"');
+
+    out.push_str(",\"parameters\":[");
+    for (pi, (pname, pval)) in decoded.iter_named().enumerate() {
+        if pi > 0 {
+            out.push(',');
+        }
+        append_decoded_param_json(out, db, pname, pval);
+    }
+    out.push_str("]}");
 }
 
 fn append_decoded_param_json(
     out: &mut String,
+    db: &XtceDb,
     pname: &str,
     pval: &xtce_decode::ParameterValue<'_, '_>,
-    unit_str: &str,
 ) {
+    let unit_str = db
+        .type_of(pval.parameter)
+        .and_then(|ty| ty.units.first())
+        .map_or("", |uid| db.name(*uid));
+    let alarm = pval.alarm_level(db).label();
+    let valid_range = pval.is_within_valid_range(db);
+
     out.push_str("{\"name\":");
     push_json_str(out, pname);
-    out.push_str(",\"raw\":");
-    push_json_str(out, &pval.raw.to_string());
-    out.push_str(",\"eng\":");
-    push_json_str(out, &pval.eng.to_string());
-    out.push_str(",\"unit\":");
+    out.push_str(",\"raw\":\"");
+    let _ = write!(JsonEscapingWriter(out), "{}", pval.raw);
+    out.push_str("\",\"eng\":\"");
+    let _ = write!(JsonEscapingWriter(out), "{}", pval.eng);
+    out.push_str("\",\"unit\":");
     push_json_str(out, unit_str);
     let _ = write!(
         out,
-        ",\"bit_offset\":{},\"bit_width\":{}}}",
+        ",\"alarm\":\"{alarm}\",\"valid_range\":{valid_range},\"bit_offset\":{},\"bit_width\":{}}}",
         pval.bit_offset, pval.bit_width
     );
 }
 
-fn append_decode_error_json(
+fn append_unrecognized_packet_json(
     out: &mut String,
-    index: usize,
-    err: &DecodeError,
-    apid: u16,
-    seq_count: u16,
+    container: &str,
+    meta: &PacketMeta,
     len: usize,
-    crc_ok: bool,
 ) {
-    let _ = write!(out, "{{\"index\":{index},\"status\":\"error\",\"error\":");
-    push_json_str(out, &err.to_string());
     let _ = write!(
         out,
-        ",\"apid\":\"0x{apid:03X}\",\"seq_count\":{seq_count},\"length\":{len},\"crc_ok\":{crc_ok},\"parameters\":[]}}"
+        "{{\"index\":{},\"status\":\"unrecognized\",\"container\":",
+        meta.index
+    );
+    push_json_str(out, container);
+    let _ = write!(
+        out,
+        ",\"apid\":\"0x{:03X}\",\"apid_num\":{},\"seq_count\":{},\"direction\":\"{}\",\"length\":{},\"crc_ok\":{},\"crc_hex\":\"0x{:04X}\",\"max_alarm\":\"NORMAL\",\"parameters\":[]}}",
+        meta.apid,
+        meta.apid,
+        meta.seq_count,
+        if meta.pkt_type == 1 { "TC" } else { "TM" },
+        len,
+        meta.crc_ok,
+        meta.crc_val
+    );
+}
+
+fn append_decode_error_json(out: &mut String, err: &DecodeError, meta: &PacketMeta, len: usize) {
+    let _ = write!(
+        out,
+        "{{\"index\":{},\"status\":\"error\",\"error\":\"",
+        meta.index
+    );
+    let _ = write!(JsonEscapingWriter(out), "{err}");
+    let _ = write!(
+        out,
+        "\",\"apid\":\"0x{:03X}\",\"seq_count\":{},\"length\":{},\"crc_ok\":{},\"max_alarm\":\"NORMAL\",\"parameters\":[]}}",
+        meta.apid, meta.seq_count, len, meta.crc_ok
     );
 }
 
@@ -1097,5 +1393,255 @@ mod tests {
             .expect("encodes corrupted TC[17,1]");
         assert!(json_bad.contains("\"crc_valid\":false"));
         assert!(json_bad.contains("TM[1,2] Telecommand Acceptance Failure"));
+    }
+
+    const ALARM_CCSDS_XML: &str = r#"<xtce:SpaceSystem xmlns:xtce="http://www.omg.org/spec/XTCE/20180204" name="SatPower">
+      <xtce:TelemetryMetaData>
+        <xtce:ParameterTypeSet>
+          <xtce:IntegerParameterType name="U16">
+            <xtce:IntegerDataEncoding sizeInBits="16" encoding="unsigned"/>
+          </xtce:IntegerParameterType>
+          <xtce:IntegerParameterType name="BusVoltageType">
+            <xtce:UnitSet><xtce:Unit>V</xtce:Unit></xtce:UnitSet>
+            <xtce:IntegerDataEncoding sizeInBits="16" encoding="unsigned">
+              <xtce:DefaultCalibrator>
+                <xtce:PolynomialCalibrator>
+                  <xtce:Term exponent="1" coefficient="0.001"/>
+                </xtce:PolynomialCalibrator>
+              </xtce:DefaultCalibrator>
+            </xtce:IntegerDataEncoding>
+            <xtce:ValidRangeSet validRangeAppliesToCalibrated="true">
+              <xtce:ValidRange minInclusive="18.0" maxInclusive="34.0"/>
+            </xtce:ValidRangeSet>
+            <xtce:DefaultAlarm>
+              <xtce:StaticAlarmRanges>
+                <xtce:WatchRange minInclusive="26.0" maxInclusive="29.5"/>
+                <xtce:WarningRange minInclusive="24.5" maxInclusive="30.5"/>
+                <xtce:CriticalRange minInclusive="22.0" maxInclusive="32.0"/>
+                <xtce:SevereRange minInclusive="20.0" maxInclusive="33.0"/>
+              </xtce:StaticAlarmRanges>
+            </xtce:DefaultAlarm>
+          </xtce:IntegerParameterType>
+          <xtce:IntegerParameterType name="TempType">
+            <xtce:UnitSet><xtce:Unit>C</xtce:Unit></xtce:UnitSet>
+            <xtce:IntegerDataEncoding sizeInBits="16" encoding="twosComplement"/>
+            <xtce:ValidRangeSet validRangeAppliesToCalibrated="true">
+              <xtce:ValidRange minInclusive="-40.0" maxInclusive="85.0"/>
+            </xtce:ValidRangeSet>
+            <xtce:DefaultAlarm>
+              <xtce:StaticAlarmRanges>
+                <xtce:WatchRange minInclusive="0.0" maxInclusive="45.0"/>
+                <xtce:WarningRange minInclusive="-10.0" maxInclusive="55.0"/>
+                <xtce:CriticalRange minInclusive="-20.0" maxInclusive="65.0"/>
+                <xtce:SevereRange minInclusive="-30.0" maxInclusive="75.0"/>
+              </xtce:StaticAlarmRanges>
+            </xtce:DefaultAlarm>
+          </xtce:IntegerParameterType>
+        </xtce:ParameterTypeSet>
+        <xtce:ParameterSet>
+          <xtce:Parameter name="HDR_W0" parameterTypeRef="U16"/>
+          <xtce:Parameter name="HDR_W1" parameterTypeRef="U16"/>
+          <xtce:Parameter name="HDR_LEN" parameterTypeRef="U16"/>
+          <xtce:Parameter name="VBUS" parameterTypeRef="BusVoltageType"/>
+          <xtce:Parameter name="TEMP" parameterTypeRef="TempType"/>
+        </xtce:ParameterSet>
+        <xtce:ContainerSet>
+          <xtce:SequenceContainer name="EpsHkPacket">
+            <xtce:EntryList>
+              <xtce:ParameterRefEntry parameterRef="HDR_W0"/>
+              <xtce:ParameterRefEntry parameterRef="HDR_W1"/>
+              <xtce:ParameterRefEntry parameterRef="HDR_LEN"/>
+              <xtce:ParameterRefEntry parameterRef="VBUS"/>
+              <xtce:ParameterRefEntry parameterRef="TEMP"/>
+            </xtce:EntryList>
+          </xtce:SequenceContainer>
+        </xtce:ContainerSet>
+      </xtce:TelemetryMetaData>
+    </xtce:SpaceSystem>"#;
+
+    fn make_ccsds_packet(apid: u16, seq: u16, payload: &[u8]) -> Vec<u8> {
+        let mut pkt = Vec::with_capacity(6 + payload.len());
+        let word0 = apid & 0x07FF;
+        let word1 = 0xC000 | (seq & 0x3FFF);
+        let data_len = (payload.len() - 1) as u16;
+        pkt.extend_from_slice(&word0.to_be_bytes());
+        pkt.extend_from_slice(&word1.to_be_bytes());
+        pkt.extend_from_slice(&data_len.to_be_bytes());
+        pkt.extend_from_slice(payload);
+        pkt
+    }
+
+    fn make_tm_frame(vcid: u8, vc_fc: u8, fhp: u16, data_field: &[u8], with_fecf: bool) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(6 + data_field.len() + if with_fecf { 2 } else { 0 });
+        let scid: u16 = 0x042;
+        let word0 = ((scid & 0x03FF) << 4) | (u16::from(vcid & 0x07) << 1);
+        frame.extend_from_slice(&word0.to_be_bytes());
+        frame.push(vc_fc);
+        frame.push(vc_fc);
+        let b4 = 0b0001_1000 | (((fhp >> 8) & 0x07) as u8);
+        let b5 = (fhp & 0xFF) as u8;
+        frame.push(b4);
+        frame.push(b5);
+        frame.extend_from_slice(data_field);
+        if with_fecf {
+            let crc = xtce_decode::tm_frame::crc16_ccitt(&frame);
+            frame.extend_from_slice(&crc.to_be_bytes());
+        }
+        frame
+    }
+
+    #[test]
+    fn decode_xtce_and_packets_reports_alarm_levels_valid_range_and_max_alarm() {
+        let cases = [
+            // (vbus_mv, temp_c, expected_vbus_alarm, expected_vbus_valid, expected_max_alarm)
+            (28_000u16, 25i16, "NORMAL", true, "NORMAL"),
+            (25_000u16, 25i16, "WATCH", true, "WATCH"),
+            (23_000u16, 25i16, "WARNING", true, "WARNING"),
+            (21_000u16, 25i16, "CRITICAL", true, "CRITICAL"),
+            (15_000u16, 25i16, "SEVERE", false, "SEVERE"),
+            // VBUS is WATCH, TEMP is CRITICAL -> packet max_alarm must be CRITICAL
+            (25_000u16, 70i16, "WATCH", true, "CRITICAL"),
+        ];
+
+        for (seq, (vbus_mv, temp_c, exp_alarm, exp_valid, exp_max)) in cases.into_iter().enumerate()
+        {
+            let mut payload = Vec::with_capacity(4);
+            payload.extend_from_slice(&vbus_mv.to_be_bytes());
+            payload.extend_from_slice(&temp_c.to_be_bytes());
+            let pkt = make_ccsds_packet(0x042, seq as u16, &payload);
+
+            let json = decode_xtce_and_packets_to_json(ALARM_CCSDS_XML, &pkt, 10)
+                .expect("decodes alarm packet");
+
+            assert!(
+                json.contains(&format!("\"max_alarm\":\"{exp_max}\"")),
+                "case {seq}: expected max_alarm={exp_max}, got: {json}"
+            );
+            assert!(
+                json.contains(&format!("\"name\":\"VBUS\",\"raw\":\"{vbus_mv}\"")),
+                "case {seq}: missing VBUS param in: {json}"
+            );
+            assert!(
+                json.contains(&format!(
+                    "\"unit\":\"V\",\"alarm\":\"{exp_alarm}\",\"valid_range\":{exp_valid}"
+                )),
+                "case {seq}: expected VBUS alarm={exp_alarm} valid_range={exp_valid}, got: {json}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_tm_frames_reassembles_fragmented_space_packet_with_fecf() {
+        // 10-byte Space Packet: 6-byte CCSDS header + 4-byte payload (VBUS=21000 mV -> CRITICAL, TEMP=24 C -> NORMAL)
+        let mut payload = Vec::with_capacity(4);
+        payload.extend_from_slice(&21_000u16.to_be_bytes());
+        payload.extend_from_slice(&24i16.to_be_bytes());
+        let pkt = make_ccsds_packet(0x042, 7, &payload);
+        assert_eq!(pkt.len(), 10);
+
+        // Fixed TM frame length = 17 bytes: 6-byte primary header + 9-byte data field + 2-byte FECF.
+        // Frame 1 carries bytes 0..9 of the 10-byte Space Packet (FHP = 0).
+        // Frame 2 carries byte 9..10 (1 byte) followed by an 8-byte CCSDS Idle Packet (FHP = 1).
+        let idle_pkt = make_ccsds_packet(0x07FF, 0, &[0xAA, 0xBB]);
+        assert_eq!(idle_pkt.len(), 8);
+
+        let f1 = make_tm_frame(2, 0, 0, &pkt[0..9], true);
+        let mut df2 = Vec::with_capacity(9);
+        df2.extend_from_slice(&pkt[9..10]);
+        df2.extend_from_slice(&idle_pkt);
+        let f2 = make_tm_frame(2, 1, 1, &df2, true);
+        assert_eq!(f1.len(), 17);
+        assert_eq!(f2.len(), 17);
+
+        let mut stream = Vec::with_capacity(34);
+        stream.extend_from_slice(&f1);
+        stream.extend_from_slice(&f2);
+
+        let json = decode_tm_frames_to_json(ALARM_CCSDS_XML, &stream, 17, true, -1, 100)
+            .expect("reassembles and decodes fragmented packet");
+
+        assert!(json.contains("\"ok\":true"), "got: {json}");
+        assert!(json.contains("\"frames_processed\":2"), "got: {json}");
+        assert!(json.contains("\"fecf_errors\":0"), "got: {json}");
+        assert!(json.contains("\"vcid_counts\":{\"2\":2}"), "got: {json}");
+        assert!(json.contains("\"packets_reassembled\":1"), "got: {json}");
+        assert!(json.contains("\"decoded_packets\":1"), "got: {json}");
+        assert!(json.contains("\"max_alarm\":\"CRITICAL\""), "got: {json}");
+        assert!(
+            json.contains("\"name\":\"VBUS\",\"raw\":\"21000\",\"eng\":\"21\",\"unit\":\"V\",\"alarm\":\"CRITICAL\",\"valid_range\":true"),
+            "got: {json}"
+        );
+        assert!(
+            json.contains("\"name\":\"TEMP\",\"raw\":\"24\",\"eng\":\"24\",\"unit\":\"C\",\"alarm\":\"NORMAL\",\"valid_range\":true"),
+            "got: {json}"
+        );
+
+        // Verify FECF CRC-16-CCITT error detection on a corrupted frame.
+        let mut bad_frame = f1;
+        let last = bad_frame.len() - 1;
+        bad_frame[last] ^= 0xFF;
+        let bad_json = decode_tm_frames_to_json(ALARM_CCSDS_XML, &bad_frame, 17, true, -1, 100)
+            .expect("reports FECF error without failing");
+        assert!(
+            bad_json.contains("\"frames_processed\":1"),
+            "got: {bad_json}"
+        );
+        assert!(bad_json.contains("\"fecf_errors\":1"), "got: {bad_json}");
+        assert!(
+            bad_json.contains("\"packets_reassembled\":0"),
+            "got: {bad_json}"
+        );
+
+        // Verify VCID filtering: filter to VCID 3 ignores packets on VCID 2 while counting VCID 2 frames.
+        let filtered_json = decode_tm_frames_to_json(ALARM_CCSDS_XML, &stream, 17, true, 3, 100)
+            .expect("filters VCID cleanly");
+        assert!(
+            filtered_json.contains("\"vcid_filter\":3"),
+            "got: {filtered_json}"
+        );
+        assert!(
+            filtered_json.contains("\"vcid_counts\":{\"2\":2}"),
+            "got: {filtered_json}"
+        );
+        assert!(
+            filtered_json.contains("\"packets_reassembled\":0"),
+            "got: {filtered_json}"
+        );
+
+        // Reject out-of-range VCID filter and too-small frame length.
+        assert!(decode_tm_frames_to_json(ALARM_CCSDS_XML, &stream, 17, true, 8, 100).is_err());
+        assert!(decode_tm_frames_to_json(ALARM_CCSDS_XML, &stream, 4, true, -1, 100).is_err());
+
+        // Exercise C-ABI export `wasm_decode_tm_frames` directly (happy path + null-buffer error).
+        // SAFETY: Both slices are valid UTF-8 / byte buffers for the duration of the call.
+        let rc = unsafe {
+            wasm_decode_tm_frames(
+                ALARM_CCSDS_XML.as_ptr(),
+                ALARM_CCSDS_XML.len(),
+                stream.as_ptr(),
+                stream.len(),
+                17,
+                1,
+                -1,
+                0,
+            )
+        };
+        assert_eq!(rc, 0);
+        // SAFETY: `wasm_result_ptr` / `wasm_result_len` point to the thread-local result buffer.
+        let abi_json = unsafe {
+            std::str::from_utf8(std::slice::from_raw_parts(
+                wasm_result_ptr(),
+                wasm_result_len(),
+            ))
+            .expect("valid UTF-8 JSON")
+        };
+        assert!(abi_json.contains("\"packets_reassembled\":1"));
+        assert!(abi_json.contains("\"max_alarm\":\"CRITICAL\""));
+
+        // SAFETY: Passing null pointers is explicitly handled and returns error code 1.
+        let rc_err = unsafe {
+            wasm_decode_tm_frames(std::ptr::null(), 0, std::ptr::null(), 0, 17, 1, -1, 0)
+        };
+        assert_eq!(rc_err, 1);
     }
 }
