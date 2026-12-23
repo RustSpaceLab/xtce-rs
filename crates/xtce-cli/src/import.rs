@@ -877,50 +877,67 @@ fn parse_fprime_enums(
     };
 
     for (idx, def) in list.iter().enumerate() {
-        let kind = def
-            .get("kind")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        if !kind.eq_ignore_ascii_case("enum") {
-            continue;
+        if let Some((qname, enum_def)) = parse_fprime_enum_def(idx, def)? {
+            enums.insert(qname, enum_def);
         }
-        let qname = def
-            .get("qualifiedName")
-            .or_else(|| def.get("name"))
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| format!("typeDefinitions[{idx}]: enum missing qualifiedName/name"))?;
-
-        let repr = parse_fprime_enum_repr(def.get("representationType"), qname)?;
-        let raw_consts = def
-            .get("enumeratedConstants")
-            .and_then(serde_json::Value::as_array)
-            .ok_or_else(|| {
-                format!("typeDefinitions[{idx}] ({qname}): enum missing enumeratedConstants array")
-            })?;
-
-        let mut constants = Vec::with_capacity(raw_consts.len());
-        for (cidx, c) in raw_consts.iter().enumerate() {
-            let cname = c
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| {
-                    format!(
-                        "typeDefinitions[{idx}] ({qname}).enumeratedConstants[{cidx}] missing name"
-                    )
-                })?;
-            let cval = c
-                .get("value")
-                .and_then(parse_json_i128)
-                .ok_or_else(|| {
-                    format!("typeDefinitions[{idx}] ({qname}).enumeratedConstants[{cidx}] ({cname}) missing integer value")
-                })?;
-            constants.push((cname.to_owned(), cval));
-        }
-
-        enums.insert(qname.to_owned(), FprimeEnumDef { repr, constants });
     }
 
     Ok(enums)
+}
+
+fn parse_fprime_enum_def(
+    idx: usize,
+    def: &serde_json::Value,
+) -> Result<Option<(String, FprimeEnumDef)>, String> {
+    let kind = def
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if !kind.eq_ignore_ascii_case("enum") {
+        return Ok(None);
+    }
+    let qname = def
+        .get("qualifiedName")
+        .or_else(|| def.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| format!("typeDefinitions[{idx}]: enum missing qualifiedName/name"))?;
+
+    let repr = parse_fprime_enum_repr(def.get("representationType"), qname)?;
+    let raw_consts = def
+        .get("enumeratedConstants")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| {
+            format!("typeDefinitions[{idx}] ({qname}): enum missing enumeratedConstants array")
+        })?;
+
+    let mut constants = Vec::with_capacity(raw_consts.len());
+    for (cidx, c) in raw_consts.iter().enumerate() {
+        constants.push(parse_fprime_enum_constant(idx, qname, cidx, c)?);
+    }
+
+    Ok(Some((qname.to_owned(), FprimeEnumDef { repr, constants })))
+}
+
+fn parse_fprime_enum_constant(
+    enum_idx: usize,
+    qname: &str,
+    cidx: usize,
+    c: &serde_json::Value,
+) -> Result<(String, i128), String> {
+    let cname = c
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            format!(
+                "typeDefinitions[{enum_idx}] ({qname}).enumeratedConstants[{cidx}] missing name"
+            )
+        })?;
+    let cval = c.get("value").and_then(parse_json_i128).ok_or_else(|| {
+        format!(
+            "typeDefinitions[{enum_idx}] ({qname}).enumeratedConstants[{cidx}] ({cname}) missing integer value"
+        )
+    })?;
+    Ok((cname.to_owned(), cval))
 }
 
 fn parse_fprime_enum_repr(
@@ -951,39 +968,47 @@ fn parse_fprime_channels(
 
     let mut channels = Vec::with_capacity(list.len());
     for (idx, ch) in list.iter().enumerate() {
-        let raw_name = ch
-            .get("name")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| format!("telemetryChannels[{idx}]: missing name"))?;
-        let name = sanitize_xtce_name(raw_name);
-        let id = ch
-            .get("id")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(idx as u64);
-        let type_obj = ch
-            .get("type")
-            .ok_or_else(|| format!("telemetryChannels[{idx}] ({raw_name}): missing type"))?;
-        let ty = parse_fprime_field_type(type_obj, raw_name, enums)?;
-        let unit = ch.get("units").and_then(parse_fprime_units);
-        let annotation = ch
-            .get("annotation")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let limits = parse_fprime_limits(ch.get("limit"));
-
-        channels.push(FprimeChannel {
-            id,
-            name,
-            ty,
-            unit,
-            annotation,
-            limits,
-        });
+        channels.push(parse_fprime_channel(idx, ch, enums)?);
     }
 
     Ok(channels)
+}
+
+fn parse_fprime_channel(
+    idx: usize,
+    ch: &serde_json::Value,
+    enums: &BTreeMap<String, FprimeEnumDef>,
+) -> Result<FprimeChannel, String> {
+    let raw_name = ch
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| format!("telemetryChannels[{idx}]: missing name"))?;
+    let name = sanitize_xtce_name(raw_name);
+    let id = ch
+        .get("id")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(idx as u64);
+    let type_obj = ch
+        .get("type")
+        .ok_or_else(|| format!("telemetryChannels[{idx}] ({raw_name}): missing type"))?;
+    let ty = parse_fprime_field_type(type_obj, raw_name, enums)?;
+    let unit = ch.get("units").and_then(parse_fprime_units);
+    let annotation = ch
+        .get("annotation")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let limits = parse_fprime_limits(ch.get("limit"));
+
+    Ok(FprimeChannel {
+        id,
+        name,
+        ty,
+        unit,
+        annotation,
+        limits,
+    })
 }
 
 fn parse_fprime_field_type(
@@ -1189,8 +1214,12 @@ fn emit_xtce_from_fprime(deployment_name: &str, channels: &[FprimeChannel]) -> S
         );
         let _ = writeln!(out, "      </xtce:IntegerParameterType>");
     }
+    let mut type_name = String::with_capacity(64);
     for ch in channels {
-        append_fprime_parameter_type_xml(&mut out, ch);
+        type_name.clear();
+        type_name.push_str(&ch.name);
+        type_name.push_str("_Type");
+        append_fprime_parameter_type_xml(&mut out, ch, &type_name);
     }
     let _ = writeln!(out, "    </xtce:ParameterTypeSet>");
 
@@ -1203,7 +1232,9 @@ fn emit_xtce_from_fprime(deployment_name: &str, channels: &[FprimeChannel]) -> S
         );
     }
     for ch in channels {
-        let type_name = format!("{}_Type", ch.name);
+        type_name.clear();
+        type_name.push_str(&ch.name);
+        type_name.push_str("_Type");
         append_parameter_xml(&mut out, &ch.name, &type_name, ch.annotation.as_deref());
     }
     let _ = writeln!(out, "    </xtce:ParameterSet>");
@@ -1257,8 +1288,7 @@ fn emit_xtce_from_fprime(deployment_name: &str, channels: &[FprimeChannel]) -> S
     out
 }
 
-fn append_fprime_parameter_type_xml(out: &mut String, ch: &FprimeChannel) {
-    let type_name = format!("{}_Type", ch.name);
+fn append_fprime_parameter_type_xml(out: &mut String, ch: &FprimeChannel, type_name: &str) {
     match &ch.ty {
         FprimeFieldType::Int(spec) => {
             let signed = if spec.signed { "true" } else { "false" };
@@ -1268,7 +1298,7 @@ fn append_fprime_parameter_type_xml(out: &mut String, ch: &FprimeChannel) {
                 "unsigned"
             };
             let _ = write!(out, "      <xtce:IntegerParameterType name=\"");
-            push_xml_escaped(out, &type_name);
+            push_xml_escaped(out, type_name);
             let _ = writeln!(out, "\" signed=\"{signed}\">");
             append_units_xml(out, ch.unit.as_deref());
             let _ = writeln!(
@@ -1281,7 +1311,7 @@ fn append_fprime_parameter_type_xml(out: &mut String, ch: &FprimeChannel) {
         }
         FprimeFieldType::Float(bits) => {
             let _ = write!(out, "      <xtce:FloatParameterType name=\"");
-            push_xml_escaped(out, &type_name);
+            push_xml_escaped(out, type_name);
             let _ = writeln!(out, "\" sizeInBits=\"{bits}\">");
             append_units_xml(out, ch.unit.as_deref());
             let _ = writeln!(
@@ -1293,7 +1323,7 @@ fn append_fprime_parameter_type_xml(out: &mut String, ch: &FprimeChannel) {
         }
         FprimeFieldType::Bool => {
             let _ = write!(out, "      <xtce:BooleanParameterType name=\"");
-            push_xml_escaped(out, &type_name);
+            push_xml_escaped(out, type_name);
             let _ = writeln!(out, "\" zeroStringValue=\"false\" oneStringValue=\"true\">");
             append_units_xml(out, ch.unit.as_deref());
             let _ = writeln!(
@@ -1305,7 +1335,7 @@ fn append_fprime_parameter_type_xml(out: &mut String, ch: &FprimeChannel) {
         FprimeFieldType::StringBytes(size_bytes) => {
             let bits = size_bytes.saturating_mul(8);
             let _ = write!(out, "      <xtce:StringParameterType name=\"");
-            push_xml_escaped(out, &type_name);
+            push_xml_escaped(out, type_name);
             let _ = writeln!(out, "\">");
             append_units_xml(out, ch.unit.as_deref());
             let _ = writeln!(out, "        <xtce:StringDataEncoding encoding=\"UTF-8\">");
@@ -1323,7 +1353,7 @@ fn append_fprime_parameter_type_xml(out: &mut String, ch: &FprimeChannel) {
                 "unsigned"
             };
             let _ = write!(out, "      <xtce:EnumeratedParameterType name=\"");
-            push_xml_escaped(out, &type_name);
+            push_xml_escaped(out, type_name);
             let _ = writeln!(out, "\">");
             append_units_xml(out, ch.unit.as_deref());
             let _ = writeln!(
