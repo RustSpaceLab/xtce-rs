@@ -67,11 +67,13 @@ pub mod charset;
 mod decoder;
 pub mod error;
 pub mod time;
+pub mod tm_frame;
 pub mod value;
 
 pub use bits::{BitCursor, BitError};
 pub use ccsds::{FramingError, PacketIter, PacketReadError, PacketReader, SpacePacketBytes};
 pub use decoder::Decoder;
 pub use error::DecodeError;
+pub use tm_frame::{TmFrameConfig, TmFrameError, TmFrameHeader, TmFrameReassembler};
 pub use value::{DecodedPacket, EngValue, ParameterValue, RawValue};
 pub use xtce_model::AlarmLevel;

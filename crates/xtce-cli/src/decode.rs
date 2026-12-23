@@ -4,6 +4,9 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Instant;
 
+use xtce_decode::tm_frame::{
+    TM_FECF_LEN, TM_PRIMARY_HEADER_LEN, TmFrameConfig, TmFrameReassembler,
+};
 use xtce_decode::{DecodeError, Decoder, EngValue, PacketReader, RawValue};
 use xtce_model::XtceDb;
 
@@ -31,6 +34,9 @@ pub struct Options<'a> {
     pub format: Format,
     pub show_raw: bool,
     pub no_summary: bool,
+    pub tm_frame_len: Option<usize>,
+    pub tm_fecf: bool,
+    pub tm_vcid: Option<u8>,
 }
 
 fn open_packet_source(packets: &Path) -> std::io::Result<Box<dyn Read>> {
@@ -91,6 +97,32 @@ fn print_summary(out: &mut impl Write, summary: &Summary) -> std::io::Result<()>
     )
 }
 
+#[derive(Default)]
+struct DecodeCounters {
+    total: usize,
+    decoded: usize,
+    unrecognised: usize,
+    failed: usize,
+    trailing: usize,
+}
+
+fn validate_tm_options(options: &Options<'_>) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(frame_len) = options.tm_frame_len {
+        let min_len = TM_PRIMARY_HEADER_LEN + if options.tm_fecf { TM_FECF_LEN } else { 0 };
+        if frame_len < min_len {
+            return Err(format!("--tm-frame-len must be at least {min_len} bytes").into());
+        }
+        if let Some(vcid) = options.tm_vcid {
+            if vcid > 7 {
+                return Err(format!("--tm-vcid must be in 0..=7, got {vcid}").into());
+            }
+        }
+    } else if options.tm_fecf || options.tm_vcid.is_some() {
+        return Err("--tm-fecf and --tm-vcid require --tm-frame-len".into());
+    }
+    Ok(())
+}
+
 /// Decodes a stream and writes the result.
 ///
 /// # Errors
@@ -103,6 +135,7 @@ pub fn run(options: &Options<'_>) -> Result<(), Box<dyn std::error::Error>> {
     if options.definition.as_os_str() == "-" && options.packets.as_os_str() == "-" {
         return Err("cannot read both definition and packets from standard input".into());
     }
+    validate_tm_options(options)?;
 
     let load_start = Instant::now();
     let db = load_definition(options.definition)?;
@@ -116,15 +149,42 @@ pub fn run(options: &Options<'_>) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let source = open_packet_source(options.packets)?;
-    let mut reader = PacketReader::new(source, options.skip_header_bytes);
     let stdout = std::io::stdout();
     let mut out = std::io::BufWriter::new(stdout.lock());
 
-    let mut decoded_count = 0usize;
-    let mut failed = 0usize;
-    let mut unrecognised = 0usize;
-    let mut trailing = 0usize;
-    let mut total = 0usize;
+    let decode_start = Instant::now();
+    let counters = decode_stream(&decoder, source, &mut out, options)?;
+    let decode_elapsed = decode_start.elapsed();
+
+    if !options.no_summary {
+        print_summary(
+            &mut out,
+            &Summary {
+                total: counters.total,
+                decoded: counters.decoded,
+                unrecognised: counters.unrecognised,
+                failed: counters.failed,
+                trailing: counters.trailing,
+                load_elapsed,
+                decode_elapsed,
+            },
+        )?;
+    }
+    out.flush()?;
+
+    if counters.failed > 0 {
+        return Err(format!("{} packet(s) failed to decode", counters.failed).into());
+    }
+    Ok(())
+}
+
+fn decode_stream<R: Read, W: Write>(
+    decoder: &Decoder<'_>,
+    source: R,
+    out: &mut W,
+    options: &Options<'_>,
+) -> Result<DecodeCounters, Box<dyn std::error::Error>> {
+    validate_tm_options(options)?;
 
     if options.format == Format::Csv {
         if options.show_raw {
@@ -134,71 +194,150 @@ pub fn run(options: &Options<'_>) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let decode_start = Instant::now();
-    let mut index = 0usize;
+    if let Some(frame_len) = options.tm_frame_len {
+        decode_tm_frames(decoder, source, out, options, frame_len)
+    } else {
+        decode_raw_packets(decoder, source, out, options)
+    }
+}
+
+fn decode_raw_packets<R: Read, W: Write>(
+    decoder: &Decoder<'_>,
+    source: R,
+    out: &mut W,
+    options: &Options<'_>,
+) -> Result<DecodeCounters, Box<dyn std::error::Error>> {
+    let mut reader = PacketReader::new(source, options.skip_header_bytes);
+    let mut counters = DecodeCounters::default();
     while let Some(framed) = reader.next_packet()? {
-        if options.limit.is_some_and(|limit| total >= limit) {
+        if options.limit.is_some_and(|limit| counters.total >= limit) {
             break;
         }
-        total += 1;
+        process_packet(decoder, framed.bytes(), out, options, &mut counters)?;
+    }
+    Ok(counters)
+}
 
-        match decoder.decode(framed.bytes()) {
-            Ok(packet) => {
-                decoded_count += 1;
-                if packet.trailing_bits() != 0 {
-                    trailing += 1;
-                }
-                match options.format {
-                    Format::Table => write_table(&mut out, index, &packet, options)?,
-                    Format::Jsonl => write_jsonl(&mut out, index, &packet, options)?,
-                    Format::Csv => write_csv(&mut out, index, &packet, options)?,
-                    Format::Quiet => {}
-                }
+fn decode_tm_frames<R: Read, W: Write>(
+    decoder: &Decoder<'_>,
+    mut source: R,
+    out: &mut W,
+    options: &Options<'_>,
+    frame_len: usize,
+) -> Result<DecodeCounters, Box<dyn std::error::Error>> {
+    let mut reassembler = TmFrameReassembler::new(TmFrameConfig {
+        frame_length: frame_len,
+        has_fecf: options.tm_fecf,
+        virtual_channel: options.tm_vcid,
+    });
+    let mut frame_buf = vec![0u8; frame_len];
+    let mut counters = DecodeCounters::default();
+    let mut io_error: Option<std::io::Error> = None;
+
+    loop {
+        if options.limit.is_some_and(|limit| counters.total >= limit) {
+            break;
+        }
+        if !read_next_tm_frame(&mut source, options.skip_header_bytes, &mut frame_buf)? {
+            break;
+        }
+        reassembler.push_frame_with(&frame_buf, |packet_bytes| {
+            if io_error.is_some() || options.limit.is_some_and(|limit| counters.total >= limit) {
+                return;
             }
-            Err(DecodeError::UnrecognizedPacket { container, .. }) => {
-                unrecognised += 1;
-                if options.format == Format::Table {
-                    writeln!(
-                        out,
-                        "packet {index}: not described by this definition (no inheritor of {container} matches)"
-                    )?;
-                } else if options.format != Format::Quiet {
-                    eprintln!(
-                        "packet {index}: not described by this definition (no inheritor of {container} matches)"
-                    );
-                }
+            if let Err(err) = process_packet(decoder, packet_bytes, out, options, &mut counters) {
+                io_error = Some(err);
             }
-            Err(error) => {
-                failed += 1;
-                if options.format == Format::Table {
-                    writeln!(out, "packet {index}: {error}")?;
-                } else {
-                    eprintln!("packet {index}: {error}");
+        })?;
+        if let Some(err) = io_error {
+            return Err(err.into());
+        }
+    }
+    Ok(counters)
+}
+
+fn read_next_tm_frame<R: Read>(
+    source: &mut R,
+    skip_header_bytes: usize,
+    frame_buf: &mut [u8],
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let mut skipped = 0usize;
+    let mut skip_buf = [0u8; 64];
+    while skipped < skip_header_bytes {
+        let to_read = (skip_header_bytes - skipped).min(skip_buf.len());
+        match source.read(&mut skip_buf[..to_read]) {
+            Ok(0) => return Ok(false),
+            Ok(n) => skipped += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    let mut read = 0usize;
+    while read < frame_buf.len() {
+        match source.read(&mut frame_buf[read..]) {
+            Ok(0) => {
+                if read == 0 {
+                    return Ok(false);
                 }
+                return Err(format!(
+                    "truncated TM transfer frame: expected {} byte(s), got {read}",
+                    frame_buf.len()
+                )
+                .into());
+            }
+            Ok(n) => read += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(true)
+}
+
+fn process_packet(
+    decoder: &Decoder<'_>,
+    bytes: &[u8],
+    out: &mut impl Write,
+    options: &Options<'_>,
+    counters: &mut DecodeCounters,
+) -> std::io::Result<()> {
+    let index = counters.total;
+    counters.total += 1;
+
+    match decoder.decode(bytes) {
+        Ok(packet) => {
+            counters.decoded += 1;
+            if packet.trailing_bits() != 0 {
+                counters.trailing += 1;
+            }
+            match options.format {
+                Format::Table => write_table(out, index, &packet, options)?,
+                Format::Jsonl => write_jsonl(out, index, &packet, options)?,
+                Format::Csv => write_csv(out, index, &packet, options)?,
+                Format::Quiet => {}
             }
         }
-        index += 1;
-    }
-    let decode_elapsed = decode_start.elapsed();
-
-    if !options.no_summary {
-        print_summary(
-            &mut out,
-            &Summary {
-                total,
-                decoded: decoded_count,
-                unrecognised,
-                failed,
-                trailing,
-                load_elapsed,
-                decode_elapsed,
-            },
-        )?;
-    }
-    out.flush()?;
-
-    if failed > 0 {
-        return Err(format!("{failed} packet(s) failed to decode").into());
+        Err(DecodeError::UnrecognizedPacket { container, .. }) => {
+            counters.unrecognised += 1;
+            if options.format == Format::Table {
+                writeln!(
+                    out,
+                    "packet {index}: not described by this definition (no inheritor of {container} matches)"
+                )?;
+            } else if options.format != Format::Quiet {
+                eprintln!(
+                    "packet {index}: not described by this definition (no inheritor of {container} matches)"
+                );
+            }
+        }
+        Err(error) => {
+            counters.failed += 1;
+            if options.format == Format::Table {
+                writeln!(out, "packet {index}: {error}")?;
+            } else {
+                eprintln!("packet {index}: {error}");
+            }
+        }
     }
     Ok(())
 }
@@ -794,6 +933,9 @@ mod tests {
             format: super::Format::Csv,
             show_raw: false,
             no_summary: false,
+            tm_frame_len: None,
+            tm_fecf: false,
+            tm_vcid: None,
         };
 
         super::write_csv(&mut out, 0, &packet, &options).expect("writes csv");
@@ -840,6 +982,9 @@ mod tests {
             format: super::Format::Quiet,
             show_raw: false,
             no_summary: true,
+            tm_frame_len: None,
+            tm_fecf: false,
+            tm_vcid: None,
         };
         let result = super::run(&options);
         assert!(result.is_err());
@@ -848,5 +993,152 @@ mod tests {
             err.to_string(),
             "cannot read both definition and packets from standard input"
         );
+    }
+
+    #[test]
+    fn decodes_space_packet_fragmented_across_two_tm_transfer_frames() {
+        const TM_XTCE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xtce:SpaceSystem name="TmMission" xmlns:xtce="http://www.omg.org/spec/XTCE/20180204">
+  <xtce:TelemetryMetaData>
+    <xtce:ParameterTypeSet>
+      <xtce:IntegerParameterType name="U16" signed="false">
+        <xtce:IntegerDataEncoding sizeInBits="16" encoding="unsigned"/>
+      </xtce:IntegerParameterType>
+      <xtce:IntegerParameterType name="U32" signed="false">
+        <xtce:IntegerDataEncoding sizeInBits="32" encoding="unsigned"/>
+      </xtce:IntegerParameterType>
+    </xtce:ParameterTypeSet>
+    <xtce:ParameterSet>
+      <xtce:Parameter name="CCSDS_ID" parameterTypeRef="U16"/>
+      <xtce:Parameter name="CCSDS_SEQ" parameterTypeRef="U16"/>
+      <xtce:Parameter name="CCSDS_LEN" parameterTypeRef="U16"/>
+      <xtce:Parameter name="TEMP_RAW" parameterTypeRef="U32"/>
+      <xtce:Parameter name="VOLT_RAW" parameterTypeRef="U32"/>
+    </xtce:ParameterSet>
+    <xtce:ContainerSet>
+      <xtce:SequenceContainer name="CCSDSPacket">
+        <xtce:EntryList>
+          <xtce:ParameterRefEntry parameterRef="CCSDS_ID"/>
+          <xtce:ParameterRefEntry parameterRef="CCSDS_SEQ"/>
+          <xtce:ParameterRefEntry parameterRef="CCSDS_LEN"/>
+          <xtce:ParameterRefEntry parameterRef="TEMP_RAW"/>
+          <xtce:ParameterRefEntry parameterRef="VOLT_RAW"/>
+        </xtce:EntryList>
+      </xtce:SequenceContainer>
+    </xtce:ContainerSet>
+  </xtce:TelemetryMetaData>
+</xtce:SpaceSystem>
+"#;
+
+        let db = XtceDb::from_xml(TM_XTCE).expect("valid XTCE definition");
+        let decoder = xtce_decode::Decoder::new(&db).expect("decoder builds");
+
+        // Build one 14-byte CCSDS Space Packet: 6-byte header + two 32-bit telemetry values.
+        let mut space_pkt = Vec::with_capacity(14);
+        space_pkt.extend_from_slice(&0x002Au16.to_be_bytes()); // APID 42
+        space_pkt.extend_from_slice(&0xC001u16.to_be_bytes()); // seq flags 3, seq count 1
+        space_pkt.extend_from_slice(&7u16.to_be_bytes()); // data field length - 1 = 7 (8 bytes)
+        space_pkt.extend_from_slice(&0x0000_1234u32.to_be_bytes()); // TEMP_RAW = 4660
+        space_pkt.extend_from_slice(&0x0000_5678u32.to_be_bytes()); // VOLT_RAW = 22136
+        assert_eq!(space_pkt.len(), 14);
+
+        // Helper to assemble a 16-byte TM Transfer Frame with 8-byte data field and 2-byte FECF.
+        let build_tm_frame = |vcid: u8, vc_fc: u8, fhp: u16, data_field: &[u8]| -> Vec<u8> {
+            assert_eq!(data_field.len(), 8);
+            let mut frame = Vec::with_capacity(16);
+            let word0 = (0x015u16 << 4) | (u16::from(vcid & 0x07) << 1);
+            frame.extend_from_slice(&word0.to_be_bytes());
+            frame.push(vc_fc);
+            frame.push(vc_fc);
+            frame.push(0x18 | ((fhp >> 8) as u8 & 0x07));
+            frame.push((fhp & 0xFF) as u8);
+            frame.extend_from_slice(data_field);
+            let crc = xtce_decode::tm_frame::crc16_ccitt(&frame);
+            frame.extend_from_slice(&crc.to_be_bytes());
+            frame
+        };
+
+        // Frame 1 (VC 2): first 8 bytes of the Space Packet (FHP = 0).
+        let frame1 = build_tm_frame(2, 0, 0, &space_pkt[0..8]);
+        // Distractor frame on VC 1 (should be ignored by --tm-vcid 2).
+        let other_vc_frame = build_tm_frame(1, 0, 0, &[0xFF; 8]);
+        // Interleaved OID idle frame on VC 2, followed by Frame 2 (VC 2) carrying the
+        // remaining 6 bytes of the Space Packet plus 2 trailing bytes starting an idle packet at FHP = 6.
+        let mut df2 = Vec::with_capacity(8);
+        df2.extend_from_slice(&space_pkt[8..14]);
+        df2.extend_from_slice(&[0x07, 0xFF]);
+        let oid_frame = build_tm_frame(2, 1, xtce_decode::tm_frame::FHP_ONLY_IDLE_DATA, &[0xAA; 8]);
+        let frame2 = build_tm_frame(2, 2, 6, &df2);
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&frame1);
+        stream.extend_from_slice(&other_vc_frame);
+        stream.extend_from_slice(&oid_frame);
+        stream.extend_from_slice(&frame2);
+
+        let options = super::Options {
+            definition: std::path::Path::new("dummy.xml"),
+            packets: std::path::Path::new("dummy.bin"),
+            root: None,
+            skip_header_bytes: 0,
+            limit: None,
+            only: &[],
+            format: super::Format::Jsonl,
+            show_raw: false,
+            no_summary: true,
+            tm_frame_len: Some(16),
+            tm_fecf: true,
+            tm_vcid: Some(2),
+        };
+
+        let mut out = Vec::new();
+        let counters =
+            super::decode_stream(&decoder, std::io::Cursor::new(stream), &mut out, &options)
+                .expect("TM frame stream decodes end-to-end");
+
+        assert_eq!(counters.total, 1);
+        assert_eq!(counters.decoded, 1);
+        assert_eq!(counters.failed, 0);
+        assert_eq!(counters.unrecognised, 0);
+
+        let jsonl = String::from_utf8(out).expect("utf8 jsonl");
+        assert_eq!(
+            jsonl,
+            "{\"packet\":0,\"values\":{\"CCSDS_ID\":42,\"CCSDS_SEQ\":49153,\"CCSDS_LEN\":7,\"TEMP_RAW\":4660,\"VOLT_RAW\":22136}}\n"
+        );
+    }
+
+    #[test]
+    fn validates_tm_frame_cli_options() {
+        let base = super::Options {
+            definition: std::path::Path::new("dummy.xml"),
+            packets: std::path::Path::new("dummy.bin"),
+            root: None,
+            skip_header_bytes: 0,
+            limit: None,
+            only: &[],
+            format: super::Format::Quiet,
+            show_raw: false,
+            no_summary: true,
+            tm_frame_len: None,
+            tm_fecf: true,
+            tm_vcid: None,
+        };
+        assert!(super::validate_tm_options(&base).is_err());
+
+        let too_short = super::Options {
+            tm_frame_len: Some(7),
+            tm_fecf: true,
+            ..base
+        };
+        assert!(super::validate_tm_options(&too_short).is_err());
+
+        let bad_vcid = super::Options {
+            tm_frame_len: Some(16),
+            tm_fecf: false,
+            tm_vcid: Some(8),
+            ..base
+        };
+        assert!(super::validate_tm_options(&bad_vcid).is_err());
     }
 }
