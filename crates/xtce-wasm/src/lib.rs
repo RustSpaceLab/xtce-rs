@@ -27,13 +27,16 @@ use std::cell::RefCell;
 use std::fmt::Write as _;
 
 use xtce_decode::tm_frame::{
-    TM_FECF_LEN, TM_PRIMARY_HEADER_LEN, TmFrameConfig, TmFrameError, TmFrameReassembler,
+    FHP_NO_HEADER, IDLE_PACKET_APID, TM_FECF_LEN, TM_OCF_LEN, TM_PRIMARY_HEADER_LEN, TmFrameConfig,
+    TmFrameError, TmFrameReassembler,
 };
 use xtce_decode::{DecodeError, Decoder, PacketIter, SpacePacketBytes};
 use xtce_model::{AlarmLevel, TypeKind, XtceDb};
 use xtce_pus::{
-    AckFlags, CucTimestamp, MAX_HIL_FRAME_LEN, ObcHousekeeping, PusHeader, PusPacket, PusResponder,
-    TcParams, TmParams, build_auth_trailer, crc16_ccitt, encode_tc, encode_tm, verify_crc16_ccitt,
+    AckFlags, BCH_CODEBLOCK_LEN, BCH_DATA_LEN, CLTU_START_SEQ, CLTU_TAIL_SEQ, Clcw, CucTimestamp,
+    MAX_HIL_FRAME_LEN, MAX_TC_FRAME_LEN, ObcHousekeeping, PusHeader, PusPacket, PusResponder,
+    TcFrameHeader, TcParams, TmParams, build_auth_trailer, crc16_ccitt, decode_cltu, encode_cltu,
+    encode_tc, encode_tc_frame, encode_tm, verify_crc16_ccitt,
 };
 
 thread_local! {
@@ -252,6 +255,71 @@ pub extern "C" fn wasm_generate_pus_stream(
         store_result(raw);
     }
     0
+}
+
+/// Generates fixed-length CCSDS 132.0-B-3 TM Transfer Frames packing and fragmenting the
+/// deterministic ECSS PUS-C telemetry stream (`scenario_id`) directly in WebAssembly memory and
+/// stores the raw concatenated frames in the result buffer.
+///
+/// Each frame carries a 6-byte Primary Header (`ocf_flag = 1`), a 4-byte OCF containing a nominal
+/// COP-1 [`Clcw`], and a 2-byte CRC-16-CCITT FECF. Pass `corrupt_frame_idx >= 0` to flip the
+/// final byte of that 0-based frame index for deterministic FECF error testing.
+///
+/// Returns `0` on success, or `1` with a JSON error payload for invalid arguments.
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_generate_tm_frames(
+    scenario_id: u32,
+    packet_count: usize,
+    frame_len: usize,
+    vcid: u8,
+    corrupt_frame_idx: i32,
+) -> i32 {
+    match generate_tm_frames(
+        scenario_id,
+        packet_count,
+        frame_len,
+        vcid,
+        corrupt_frame_idx,
+    ) {
+        Ok(bytes) => {
+            store_result(bytes);
+            0
+        }
+        Err(err) => store_json_error(&err),
+    }
+}
+
+/// Wraps a raw ECSS PUS-C Telecommand packet in a CCSDS 232.0-B-4 TC Transfer Frame (with
+/// CRC-16-CCITT FECF) and a CCSDS 231.0-B-4 CLTU with BCH(63,56) codeblocks, verifies round-trip
+/// decoding via [`decode_cltu`], encodes a nominal 4-byte COP-1 [`Clcw`], and writes the JSON
+/// report to the result buffer.
+///
+/// Returns `0` on success, or `1` with a JSON error payload on invalid input or encoding failure.
+///
+/// # Safety
+///
+/// `pus_tc_ptr` must point to a valid byte slice of length `pus_tc_len` in linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wasm_encode_cltu_and_tc(
+    scid: u16,
+    vcid: u8,
+    seq: u8,
+    pus_tc_ptr: *const u8,
+    pus_tc_len: usize,
+) -> i32 {
+    if pus_tc_ptr.is_null() || pus_tc_len == 0 {
+        return store_json_error("empty PUS TC buffer");
+    }
+    // SAFETY: Caller guarantees `pus_tc_ptr..pus_tc_ptr + pus_tc_len` is valid initialized memory.
+    let pus_tc = unsafe { std::slice::from_raw_parts(pus_tc_ptr, pus_tc_len) };
+
+    match encode_cltu_and_tc_to_json(scid, vcid, seq, pus_tc) {
+        Ok(json) => {
+            store_result(json.into_bytes());
+            0
+        }
+        Err(err) => store_json_error(&err),
+    }
 }
 
 fn push_json_escaped(out: &mut String, s: &str) {
@@ -1146,6 +1214,219 @@ pub fn wrap_in_pcap(raw_stream: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Generates fixed-length CCSDS 132.0-B-3 TM Transfer Frames packing and fragmenting a
+/// deterministic ECSS PUS-C telemetry stream (`scenario_id`).
+///
+/// Each frame contains:
+/// * a 6-byte TM Primary Header (`version = 0`, `scid = 0x0123`, `vcid`, `ocf_flag = 1`,
+///   incrementing `mc_fc`/`vc_fc`, `secondary_header_flag = 0`, `synch_flag = 0`,
+///   `packet_order_flag = 0`, `segment_length_id = 3`, exact 11-bit `first_header_pointer`),
+/// * a fixed-length Transfer Frame Data Field (with a trailing CCSDS Idle Packet of
+///   `APID = 0x07FF` when at least 7 bytes remain in the final frame, or `0x00` padding when
+///   fewer than 7 bytes remain),
+/// * a 4-byte Operational Control Field carrying a nominal COP-1 [`Clcw`], and
+/// * a 2-byte big-endian CRC-16-CCITT FECF.
+///
+/// When `corrupt_frame_idx >= 0`, the final byte of that 0-based frame index is XOR-flipped
+/// with `0xFF` so downstream decoders flag an FECF mismatch.
+///
+/// # Errors
+///
+/// Returns an error string if `vcid > 7` or `frame_len` is outside `16..=2048`.
+pub fn generate_tm_frames(
+    scenario_id: u32,
+    packet_count: usize,
+    frame_len: usize,
+    vcid: u8,
+    corrupt_frame_idx: i32,
+) -> Result<Vec<u8>, String> {
+    const SCID: u16 = 0x0123;
+    const DEFAULT_SEED: u64 = 42;
+    const OVERHEAD_LEN: usize = TM_PRIMARY_HEADER_LEN + TM_OCF_LEN + TM_FECF_LEN;
+
+    if vcid > 7 {
+        return Err(format!("invalid VCID {vcid} (expected 0..=7)"));
+    }
+    if !(16..=2048).contains(&frame_len) {
+        return Err(format!(
+            "invalid TM frame length {frame_len} (expected 16..=2048)"
+        ));
+    }
+
+    let count = packet_count.clamp(1, 5_000);
+    let data_field_len = frame_len - OVERHEAD_LEN;
+    let raw_stream = generate_pus_stream_bytes(scenario_id, count, DEFAULT_SEED);
+
+    let mut pkt_starts = Vec::with_capacity(count);
+    let mut offset = 0usize;
+    for framed_res in PacketIter::new(&raw_stream, 0) {
+        let Ok(framed) = framed_res else {
+            break;
+        };
+        pkt_starts.push(offset);
+        offset += framed.bytes().len();
+    }
+
+    let frame_count = raw_stream.len().div_ceil(data_field_len).max(1);
+    let mut out = Vec::with_capacity(frame_count * frame_len);
+    let mut start_cursor = 0usize;
+
+    for frame_idx in 0..frame_count {
+        let data_start = frame_idx * data_field_len;
+        let data_end = (data_start + data_field_len).min(raw_stream.len());
+        let used = data_end - data_start;
+        let remaining = data_field_len - used;
+
+        while start_cursor < pkt_starts.len() && pkt_starts[start_cursor] < data_start {
+            start_cursor += 1;
+        }
+
+        let fhp = if start_cursor < pkt_starts.len() && pkt_starts[start_cursor] < data_end {
+            (pkt_starts[start_cursor] - data_start) as u16
+        } else if frame_idx + 1 == frame_count && remaining >= 7 {
+            used as u16
+        } else {
+            FHP_NO_HEADER
+        };
+
+        let frame_byte_start = out.len();
+        let word0 = ((SCID & 0x03FF) << 4) | (u16::from(vcid & 0x07) << 1) | 1;
+        let mc_fc = (frame_idx & 0xFF) as u8;
+        let vc_fc = (frame_idx & 0xFF) as u8;
+        let b4 = 0b0001_1000 | (((fhp >> 8) & 0x07) as u8);
+        let b5 = (fhp & 0xFF) as u8;
+
+        out.extend_from_slice(&word0.to_be_bytes());
+        out.push(mc_fc);
+        out.push(vc_fc);
+        out.push(b4);
+        out.push(b5);
+
+        out.extend_from_slice(&raw_stream[data_start..data_end]);
+        if remaining >= 7 {
+            let idle_data_len = (remaining - 7) as u16;
+            out.extend_from_slice(&IDLE_PACKET_APID.to_be_bytes());
+            out.extend_from_slice(&0xC000u16.to_be_bytes());
+            out.extend_from_slice(&idle_data_len.to_be_bytes());
+            out.resize(out.len() + remaining - 6, 0x00);
+        } else if remaining > 0 {
+            out.resize(out.len() + remaining, 0x00);
+        }
+
+        let clcw = Clcw {
+            control_word_type: 0,
+            clcw_version: 0,
+            status_field: 0,
+            cop_in_effect: 1,
+            virtual_channel_id: vcid,
+            rsvd_spare: 0,
+            no_rf_available: false,
+            no_bit_lock: false,
+            lockout: false,
+            wait: false,
+            retransmit: false,
+            farm_b_counter: 0,
+            report_value: vc_fc,
+        };
+        let ocf = clcw
+            .encode()
+            .map_err(|e| format!("CLCW encode error: {e}"))?;
+        out.extend_from_slice(&ocf);
+
+        let crc = crc16_ccitt(&out[frame_byte_start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+
+        if corrupt_frame_idx >= 0 && (corrupt_frame_idx as usize) == frame_idx {
+            let last = out.len() - 1;
+            out[last] ^= 0xFF;
+        }
+    }
+
+    Ok(out)
+}
+
+/// Wraps a PUS-C telecommand payload in a CCSDS 232.0-B-4 TC Transfer Frame (with FECF) and a
+/// CCSDS 231.0-B-4 CLTU, verifies round-trip decoding via [`decode_cltu`], encodes a nominal
+/// COP-1 [`Clcw`], and formats the result as JSON.
+///
+/// # Errors
+///
+/// Returns an error string if `pus_tc` is empty or exceeds the TC Transfer Frame limit, if header
+/// fields are out of range, or if CLTU / CLCW encoding or verification fails.
+pub fn encode_cltu_and_tc_to_json(
+    scid: u16,
+    vcid: u8,
+    seq: u8,
+    pus_tc: &[u8],
+) -> Result<String, String> {
+    const MAX_CLTU_LEN: usize = CLTU_START_SEQ.len()
+        + MAX_TC_FRAME_LEN.div_ceil(BCH_DATA_LEN) * BCH_CODEBLOCK_LEN
+        + CLTU_TAIL_SEQ.len();
+
+    if pus_tc.is_empty() {
+        return Err(String::from("empty PUS TC buffer"));
+    }
+
+    let header = TcFrameHeader {
+        version: 0,
+        bypass_flag: false,
+        control_command_flag: false,
+        spacecraft_id: scid,
+        virtual_channel_id: vcid,
+        frame_length: 0,
+        frame_sequence_number: seq,
+    };
+
+    let mut tc_frame_buf = [0u8; MAX_TC_FRAME_LEN];
+    let tc_frame_len = encode_tc_frame(&header, pus_tc, true, &mut tc_frame_buf)
+        .map_err(|e| format!("TC frame encode error: {e}"))?;
+    let tc_frame = &tc_frame_buf[..tc_frame_len];
+
+    let mut cltu_buf = [0u8; MAX_CLTU_LEN];
+    let cltu_len =
+        encode_cltu(tc_frame, &mut cltu_buf).map_err(|e| format!("CLTU encode error: {e}"))?;
+    let cltu = &cltu_buf[..cltu_len];
+    let codeblocks = tc_frame_len.div_ceil(BCH_DATA_LEN);
+
+    let mut decoded_buf = [0u8; MAX_TC_FRAME_LEN + BCH_DATA_LEN];
+    let (decoded_len, _corrected) =
+        decode_cltu(cltu, &mut decoded_buf).map_err(|e| format!("CLTU decode error: {e}"))?;
+    let cltu_decoded_ok = decoded_len >= tc_frame_len && &decoded_buf[..tc_frame_len] == tc_frame;
+
+    let clcw = Clcw {
+        control_word_type: 0,
+        clcw_version: 0,
+        status_field: 0,
+        cop_in_effect: 1,
+        virtual_channel_id: vcid,
+        rsvd_spare: 0,
+        no_rf_available: false,
+        no_bit_lock: false,
+        lockout: false,
+        wait: false,
+        retransmit: false,
+        farm_b_counter: 0,
+        report_value: seq.wrapping_add(1),
+    };
+    let clcw_bytes = clcw
+        .encode()
+        .map_err(|e| format!("CLCW encode error: {e}"))?;
+
+    let mut out = String::with_capacity(tc_frame_len * 2 + cltu_len * 2 + 160);
+    out.push_str("{\"ok\":true,\"tc_frame_hex\":\"");
+    write_hex_into(tc_frame, &mut out);
+    let _ = write!(out, "\",\"tc_frame_len\":{tc_frame_len},\"cltu_hex\":\"");
+    write_hex_into(cltu, &mut out);
+    let _ = write!(
+        out,
+        "\",\"cltu_len\":{cltu_len},\"codeblocks\":{codeblocks},\"clcw_nominal_hex\":\""
+    );
+    write_hex_into(&clcw_bytes, &mut out);
+    let _ = write!(out, "\",\"cltu_decoded_ok\":{cltu_decoded_ok}}}");
+
+    Ok(out)
+}
+
 /// Assembles an ECSS-E-ST-70-41C (PUS-C) Telecommand (`TC[service, subtype]`) in WebAssembly
 /// linear memory, optionally signs it with a 12-byte SipHash-2-4 dual-use authentication trailer
 /// (`TC_AUTH_TRAILER_LEN`), runs it against the `#![no_std]` [`PusResponder`] On-Board Computer
@@ -1642,6 +1923,102 @@ mod tests {
         let rc_err = unsafe {
             wasm_decode_tm_frames(std::ptr::null(), 0, std::ptr::null(), 0, 17, 1, -1, 0)
         };
+        assert_eq!(rc_err, 1);
+    }
+
+    #[test]
+    fn generate_tm_frames_roundtrips_through_wasm_tm_frame_decoder() {
+        let frames =
+            generate_tm_frames(1, 12, 64, 2, -1).expect("generates 12 packets in TM frames");
+        assert_eq!(frames.len() % 64, 0);
+        assert!(frames.len() >= 128, "expected multiple TM frames");
+
+        // Verify nominal OCF CLCW inside the first frame.
+        let first_hdr = xtce_decode::tm_frame::TmFrameHeader::parse(&frames[..64])
+            .expect("valid TM primary header");
+        assert_eq!(first_hdr.version, 0);
+        assert_eq!(first_hdr.spacecraft_id, 0x0123);
+        assert_eq!(first_hdr.virtual_channel_id, 2);
+        assert!(first_hdr.ocf_flag);
+        assert_eq!(first_hdr.segment_length_id, 3);
+        let ocf: [u8; 4] = frames[64 - 6..64 - 2].try_into().expect("4-byte OCF");
+        let clcw = Clcw::parse(ocf).expect("valid CLCW");
+        assert_eq!(clcw.cop_in_effect, 1);
+        assert_eq!(clcw.virtual_channel_id, 2);
+        assert_eq!(clcw.report_value, first_hdr.virtual_channel_frame_count);
+
+        let json = decode_tm_frames_to_json(ALARM_CCSDS_XML, &frames, 64, true, -1, 100)
+            .expect("decodes generated TM frames");
+        assert!(json.contains("\"fecf_errors\":0"), "got: {json}");
+        assert!(json.contains("\"frame_errors\":0"), "got: {json}");
+        assert!(json.contains("\"packets_reassembled\":12"), "got: {json}");
+        assert!(json.contains("\"trailing_bytes\":0"), "got: {json}");
+
+        let corrupted =
+            generate_tm_frames(1, 12, 64, 2, 1).expect("generates frames with frame 1 corrupted");
+        let corrupt_json = decode_tm_frames_to_json(ALARM_CCSDS_XML, &corrupted, 64, true, -1, 100)
+            .expect("reports FECF error");
+        assert!(
+            corrupt_json.contains("\"fecf_errors\":1"),
+            "got: {corrupt_json}"
+        );
+
+        // Reject invalid frame lengths and VCIDs.
+        assert!(generate_tm_frames(0, 4, 15, 0, -1).is_err());
+        assert!(generate_tm_frames(0, 4, 2049, 0, -1).is_err());
+        assert!(generate_tm_frames(0, 4, 64, 8, -1).is_err());
+
+        // Exercise C-ABI export `wasm_generate_tm_frames`.
+        assert_eq!(wasm_generate_tm_frames(0, 12, 64, 1, -1), 0);
+        // SAFETY: `wasm_result_ptr` / `wasm_result_len` point to the thread-local result buffer.
+        let abi_bytes = unsafe { std::slice::from_raw_parts(wasm_result_ptr(), wasm_result_len()) };
+        assert_eq!(abi_bytes.len() % 64, 0);
+        assert_eq!(wasm_generate_tm_frames(0, 12, 64, 9, -1), 1);
+    }
+
+    #[test]
+    fn encode_cltu_and_tc_roundtrips_real_pus_tc() {
+        let mut tc_buf = [0u8; MAX_HIL_FRAME_LEN];
+        let tc_len = encode_tc(
+            &TcParams {
+                apid: 0x010,
+                sequence_count: 5,
+                ack: AckFlags::ACCEPT_AND_COMPLETE,
+                service: 17,
+                subtype: 1,
+                source_id: 0x0042,
+            },
+            &[],
+            &mut tc_buf,
+        )
+        .expect("encodes TC[17,1]");
+        let pus_tc = &tc_buf[..tc_len];
+
+        let json = encode_cltu_and_tc_to_json(0x0123, 2, 7, pus_tc)
+            .expect("wraps TC[17,1] in TC frame and CLTU");
+        assert!(json.contains("\"ok\":true"), "got: {json}");
+        assert!(json.contains("\"cltu_decoded_ok\":true"), "got: {json}");
+        assert!(
+            json.to_ascii_uppercase().contains("\"CLTU_HEX\":\"EB90"),
+            "missing EB90 start sequence in: {json}"
+        );
+
+        // Exercise C-ABI export `wasm_encode_cltu_and_tc` (happy path + null buffer error).
+        // SAFETY: `pus_tc` is valid for the duration of the call.
+        let rc = unsafe { wasm_encode_cltu_and_tc(0x0123, 2, 7, pus_tc.as_ptr(), pus_tc.len()) };
+        assert_eq!(rc, 0);
+        // SAFETY: `wasm_result_ptr` / `wasm_result_len` point to the thread-local result buffer.
+        let abi_json = unsafe {
+            std::str::from_utf8(std::slice::from_raw_parts(
+                wasm_result_ptr(),
+                wasm_result_len(),
+            ))
+            .expect("valid UTF-8 JSON")
+        };
+        assert!(abi_json.contains("\"cltu_decoded_ok\":true"));
+
+        // SAFETY: Passing a null pointer is explicitly handled and returns error code 1.
+        let rc_err = unsafe { wasm_encode_cltu_and_tc(0x0123, 2, 7, std::ptr::null(), 0) };
         assert_eq!(rc_err, 1);
     }
 }

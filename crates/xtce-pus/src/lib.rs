@@ -26,12 +26,19 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+pub mod ccsds_link;
 pub mod crc;
 pub mod hil;
 pub mod packet;
 pub mod security;
 pub mod services;
 
+pub use ccsds_link::{
+    BCH_CODEBLOCK_LEN, BCH_DATA_LEN, CLTU_FILL_BYTE, CLTU_START_SEQ, CLTU_TAIL_SEQ, Clcw,
+    LinkError, MAX_TC_FRAME_LEN, TC_FECF_LEN, TC_PRIMARY_HEADER_LEN, TcFrameHeader,
+    TcSegmentHeader, TcTransferFrame, bch63_56_decode, bch63_56_parity, decode_cltu, encode_cltu,
+    encode_tc_frame,
+};
 pub use crc::{crc16_ccitt, verify_crc16_ccitt};
 pub use hil::{
     ERR_CODE_CRC_MISMATCH, ERR_CODE_NOT_A_TC, ERR_CODE_UNSUPPORTED, EVENT_ID_CORRUPTED_TC,
