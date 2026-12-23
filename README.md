@@ -20,13 +20,13 @@ validated against that same implementation packet for packet.
 |---|---|
 | [`xtce-model`](https://crates.io/crates/xtce-model) | XTCE XML → arena-backed IR, reference resolution, validation; telemetry and telecommands |
 | [`xtce-decode`](https://crates.io/crates/xtce-decode) | IR + `&[u8]` / `PacketReader` → parameter values |
-| [`xtce-codegen`](https://crates.io/crates/xtce-codegen) | IR → a static Rust decoder with every offset baked in |
+| [`xtce-codegen`](https://crates.io/crates/xtce-codegen) | IR → a bidirectional `#![no_std]` static Rust decoder (`decode`) & encoder (`encode`) with every bit offset baked in |
 | [`xtce-pus`](https://crates.io/crates/xtce-pus) | `#![no_std]` ECSS-E-ST-70-41C (PUS-C) framing, CRC-16-CCITT, and HIL OBC responder |
-| [`xtce-cli`](https://crates.io/crates/xtce-cli) | `xtce info`, `xtce decode`, `xtce codegen`, `xtce compile`, `xtce wireshark`, `xtce pcap`, `xtce encode`, `xtce pus`, `xtce diff`, `xtce validate`, `xtce sim`, `xtce listen`, `xtce lsp`, `xtce bench` |
-| `xtce-wasm` | Client-side WebAssembly (`wasm32-unknown-unknown`) XTCE 1.2, CCSDS, ECSS PUS-C, `.pcap` decoder & closed-loop HIL OBC telecommand builder |
+| [`xtce-cli`](https://crates.io/crates/xtce-cli) | `xtce info`, `xtce decode` (`table`/`jsonl`/`csv`/`parquet` + TM Transfer Frames), `xtce codegen`, `xtce compile` (incl. `openmct`/`c-header`/`python-ctypes`), `xtce import` (OpenC3 COSMOS), `xtce wireshark`, `xtce pcap`, `xtce encode`, `xtce pus`, `xtce diff`, `xtce validate`, `xtce sim`, `xtce listen`, `xtce lsp`, `xtce bench` |
+| `xtce-wasm` | Client-side WebAssembly (`wasm32-unknown-unknown`) XTCE 1.2, CCSDS Space Packet & TM Transfer Frame, ECSS PUS-C, `.pcap` decoder with alarm evaluation & closed-loop HIL OBC telecommand builder |
 | `editors/vscode` | Zero-dependency VS Code extension for XTCE 1.2 XML (`xtce lsp` diagnostics, hover, definition, symbols & completion) |
 | `action.yml` | Composite GitHub Action for XTCE 1.2 validation & Markdown semantic diff tables in `$GITHUB_STEP_SUMMARY` |
-| `xtce-py` | Python bindings (PyO3), built by `maturin` |
+| `xtce-py` | Python bindings (PyO3, GIL-free batch decoding, CCSDS TM Transfer Frames & XTCE alarm reporting), built by `maturin` |
 | `xtask` | differential test harness against the Python reference |
 
 Scope is a deliberate subset of XTCE, documented in [`SUPPORTED.md`](SUPPORTED.md).
@@ -88,6 +88,11 @@ $ cargo run --release -p xtce-cli -- pcap \
       testdata/spp/jpss/J01_G011_LZ_2021-04-09T00-00-00Z_V01.DAT1 --limit 10 -o jpss.pcap
 $ cargo run --release -p xtce-cli -- pus --hil-demo
 $ cargo run --release -p xtce-cli -- pus --emit-xtce -o ecss_pus.xml
+$ cargo run --release -p xtce-cli -- decode \
+      testdata/spp/jpss/jpss1_geolocation_xtce_v1.xml \
+      testdata/spp/jpss/J01_G011_LZ_2021-04-09T00-00-00Z_V01.DAT1 --format parquet -o jpss.parquet
+$ cargo run --release -p xtce-cli -- import --from cosmos cmd_tlm.txt -o mission.xml
+$ cargo run --release -p xtce-cli -- compile ecss_pus.xml --target openmct -o mission_openmct.js
 $ cargo run --release -p xtce-cli -- compile ecss_pus.xml --target c-header -o mission_telemetry.h
 $ cargo run --release -p xtce-cli -- compile ecss_pus.xml --target python-ctypes -o mission_telemetry.py
 $ cargo run --release -p xtce-cli -- validate ecss_pus.xml --strict
@@ -124,7 +129,7 @@ committed under `testdata/golden/`.
 ### Everything, the short way
 
 ```console
-$ cargo test --workspace     # 219 tests across 8 crates
+$ cargo test --workspace     # 280+ tests across 8 crates (including bit-for-bit no_std encode/decode round-trips)
 $ cargo xtask diff           # the differential suite, 18 definition/stream pairs
 ```
 
