@@ -66,6 +66,7 @@ pub mod ccsds;
 pub mod charset;
 mod decoder;
 pub mod error;
+pub mod time;
 pub mod value;
 
 pub use bits::{BitCursor, BitError};

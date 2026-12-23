@@ -24,6 +24,7 @@ mod decode;
 mod diff;
 mod encode;
 mod info;
+mod listen;
 mod lsp;
 mod pcap;
 mod pus;
@@ -289,6 +290,37 @@ enum Command {
         out: Option<PathBuf>,
     },
 
+    /// Bridge a live UDP CCSDS telemetry stream to JSONL stdout and/or an RFC 6455 WebSocket server.
+    Listen {
+        /// XTCE definition. Use '-' to read from standard input.
+        definition: PathBuf,
+
+        /// Local UDP address to bind and receive CCSDS telemetry datagrams from.
+        #[arg(long, default_value = "127.0.0.1:5006")]
+        udp: String,
+
+        /// Optional TCP address (e.g. 127.0.0.1:8080) for a live RFC 6455 WebSocket broadcast server.
+        #[arg(long)]
+        ws: Option<String>,
+
+        /// Container to start from. Defaults to CCSDSPacket, CCSDSTelemetryPacket, or the
+        /// only container without a base.
+        #[arg(long)]
+        root: Option<String>,
+
+        /// Bytes of per-packet wrapper to skip before each CCSDS header.
+        #[arg(long, default_value_t = 0)]
+        skip_header_bytes: usize,
+
+        /// Stop cleanly after receiving this many UDP datagrams.
+        #[arg(long)]
+        limit: Option<usize>,
+
+        /// Suppress JSONL output on standard output when only broadcasting over WebSocket.
+        #[arg(long)]
+        quiet: bool,
+    },
+
     /// Start the XTCE 1.2 Language Server Protocol (LSP) JSON-RPC server over stdio.
     Lsp,
 }
@@ -444,8 +476,49 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             pcap_format: pcap,
             out: out.as_deref(),
         }),
+        Command::Listen {
+            definition,
+            udp,
+            ws,
+            root,
+            skip_header_bytes,
+            limit,
+            quiet,
+        } => run_listen(
+            &definition,
+            &udp,
+            ws.as_deref(),
+            root.as_deref(),
+            skip_header_bytes,
+            limit,
+            quiet,
+        ),
         Command::Lsp => lsp::run_stdio(),
     }
+}
+
+fn run_listen(
+    definition: &Path,
+    udp: &str,
+    ws: Option<&str>,
+    root: Option<&str>,
+    skip_header_bytes: usize,
+    limit: Option<usize>,
+    quiet: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let db = load_db(definition)?;
+    listen::run_with_db(
+        &db,
+        &listen::Options {
+            definition,
+            udp,
+            ws,
+            root,
+            skip_header_bytes,
+            limit,
+            quiet,
+        },
+    )
 }
 
 fn run_compile(
