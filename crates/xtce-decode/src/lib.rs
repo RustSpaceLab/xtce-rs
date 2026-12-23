@@ -60,6 +60,7 @@
     clippy::cast_lossless
 )]
 
+pub mod aos_frame;
 pub mod bits;
 pub mod calibrate;
 pub mod ccsds;
@@ -70,6 +71,7 @@ pub mod time;
 pub mod tm_frame;
 pub mod value;
 
+pub use aos_frame::{AosFrameConfig, AosFrameError, AosFrameHeader, AosFrameReassembler};
 pub use bits::{BitCursor, BitError};
 pub use ccsds::{FramingError, PacketIter, PacketReadError, PacketReader, SpacePacketBytes};
 pub use decoder::Decoder;

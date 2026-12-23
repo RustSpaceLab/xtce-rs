@@ -112,6 +112,31 @@ enum Command {
             value_parser = clap::value_parser!(u8).range(0..=7)
         )]
         tm_vcid: Option<u8>,
+
+        /// Read fixed-length CCSDS 732.0-B-4 AOS Transfer Frames of this byte length and
+        /// reassemble the embedded Space Packets before decoding.
+        #[arg(long = "aos-frame-len", value_name = "BYTES")]
+        aos_frame_len: Option<usize>,
+
+        /// Fixed byte length of the optional AOS Insert Zone after the 6-byte Primary Header.
+        #[arg(long = "aos-insert-zone", value_name = "BYTES", default_value_t = 0)]
+        aos_insert_zone: usize,
+
+        /// Expect a 4-byte Operational Control Field (OCF) before the FECF in each AOS frame.
+        #[arg(long = "aos-ocf", default_value_t = false)]
+        aos_ocf: bool,
+
+        /// Verify trailing 2-byte FECF CRC-16-CCITT on each AOS Transfer Frame.
+        #[arg(long = "aos-fecf", default_value_t = false)]
+        aos_fecf: bool,
+
+        /// Filter AOS Transfer Frames to a single Virtual Channel ID (0-63).
+        #[arg(
+            long = "aos-vcid",
+            value_name = "VCID",
+            value_parser = clap::value_parser!(u8).range(0..=63)
+        )]
+        aos_vcid: Option<u8>,
     },
 
     /// Compile a definition into a static Rust decoder.
@@ -344,7 +369,7 @@ enum Command {
         quiet: bool,
     },
 
-    /// Import third-party telemetry definitions (e.g. OpenC3 COSMOS) into OMG XTCE 1.2 XML.
+    /// Import third-party telemetry definitions (OpenC3 COSMOS, NASA F Prime) into OMG XTCE 1.2 XML.
     Import {
         /// Source definition format.
         #[arg(long, value_enum, default_value_t = import::SourceFormat::Cosmos)]
@@ -409,6 +434,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             tm_frame_len,
             tm_fecf,
             tm_vcid,
+            aos_frame_len,
+            aos_insert_zone,
+            aos_ocf,
+            aos_fecf,
+            aos_vcid,
         } => decode::run(&decode::Options {
             definition: &definition,
             packets: &packets,
@@ -423,6 +453,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             tm_frame_len,
             tm_fecf,
             tm_vcid,
+            aos_frame_len,
+            aos_insert_zone,
+            aos_ocf,
+            aos_fecf,
+            aos_vcid,
         }),
         Command::Codegen {
             definition,

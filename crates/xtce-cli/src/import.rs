@@ -1,16 +1,23 @@
 //! `xtce import` — convert third-party spacecraft telemetry definitions into OMG XTCE 1.2 XML.
 //!
-//! Currently supports **OpenC3 COSMOS** (`--from cosmos`) telemetry definition files (`.txt`):
-//! - `TELEMETRY <TARGET> <PACKET> <BIG_ENDIAN|LITTLE_ENDIAN> ["description"]`
-//! - `APPEND_ID_ITEM` / `ID_ITEM` (discriminator fields lowered into `<BaseContainer>` +
-//!   `<RestrictionCriteria>`)
-//! - `APPEND_ITEM` / `ITEM` (`UINT`, `INT`, `FLOAT`, `STRING`, `BLOCK`, with explicit bit offsets
-//!   mapped to `<LocationInContainerInBits referenceLocation="containerStart">`)
-//! - `UNITS <FULL_NAME> <ABBR>`
-//! - `POLY_READ_CONVERSION <c0> <c1> [c2 ...]` (`<PolynomialCalibrator>`)
-//! - `STATE <LABEL> <VALUE> [COLOR]` (`<EnumeratedParameterType>`)
-//! - `LIMITS <SET> <PERSISTENCE> <RED_LOW> <YELLOW_LOW> <YELLOW_HIGH> <RED_HIGH>`
-//!   (`<DefaultAlarm><StaticAlarmRanges>` with `<WarningRange>` and `<CriticalRange>`)
+//! Currently supports:
+//! - **OpenC3 COSMOS** (`--from cosmos`) telemetry definition files (`.txt`):
+//!   - `TELEMETRY <TARGET> <PACKET> <BIG_ENDIAN|LITTLE_ENDIAN> ["description"]`
+//!   - `APPEND_ID_ITEM` / `ID_ITEM` (discriminator fields lowered into `<BaseContainer>` +
+//!     `<RestrictionCriteria>`)
+//!   - `APPEND_ITEM` / `ITEM` (`UINT`, `INT`, `FLOAT`, `STRING`, `BLOCK`, with explicit bit offsets
+//!     mapped to `<LocationInContainerInBits referenceLocation="containerStart">`)
+//!   - `UNITS <FULL_NAME> <ABBR>`
+//!   - `POLY_READ_CONVERSION <c0> <c1> [c2 ...]` (`<PolynomialCalibrator>`)
+//!   - `STATE <LABEL> <VALUE> [COLOR]` (`<EnumeratedParameterType>`)
+//!   - `LIMITS <SET> <PERSISTENCE> <RED_LOW> <YELLOW_LOW> <YELLOW_HIGH> <RED_HIGH>`
+//!     (`<DefaultAlarm><StaticAlarmRanges>` with `<WarningRange>` and `<CriticalRange>`)
+//! - **NASA F Prime** (`--from fprime`) JSON telemetry dictionaries:
+//!   - `metadata.deploymentName`
+//!   - `typeDefinitions` (`kind: "enum"`, `representationType`, `enumeratedConstants`)
+//!   - `telemetryChannels` (`U8`/`I8`/`U16`/`I16`/`U32`/`I32`/`U64`/`I64`, `F32`/`F64`, `bool`,
+//!     `string` with `size` bytes, and `enum` references)
+//!   - `limit.low` / `limit.high` (`yellow`, `orange`, `red`) mapped to `<DefaultAlarm><StaticAlarmRanges>`
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -22,6 +29,8 @@ use std::path::Path;
 pub enum SourceFormat {
     /// OpenC3 COSMOS telemetry definition text format (`cmd_tlm/*.txt`).
     Cosmos,
+    /// NASA F Prime (FPP/F') JSON telemetry dictionary format.
+    Fprime,
 }
 
 /// CLI options for `xtce import`.
@@ -97,6 +106,7 @@ pub fn run(opts: &Options<'_>) -> Result<(), Box<dyn std::error::Error>> {
 
     let xml = match opts.from {
         SourceFormat::Cosmos => cosmos_to_xtce(&source)?,
+        SourceFormat::Fprime => fprime_to_xtce(&source)?,
     };
 
     match opts.out {
@@ -769,12 +779,633 @@ fn push_xml_escaped(out: &mut String, text: &str) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// NASA F Prime (FPP/F') JSON telemetry dictionary importer
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct IntSpec {
+    bits: u32,
+    signed: bool,
+}
+
+#[derive(Clone, Debug)]
+struct FprimeEnumDef {
+    repr: IntSpec,
+    constants: Vec<(String, i128)>,
+}
+
+#[derive(Clone, Debug)]
+enum FprimeFieldType {
+    Int(IntSpec),
+    Float(u32),
+    Bool,
+    StringBytes(u32),
+    Enum(FprimeEnumDef),
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct FprimeBandLimits {
+    min: Option<f64>,
+    max: Option<f64>,
+}
+
+impl FprimeBandLimits {
+    fn is_empty(self) -> bool {
+        self.min.is_none() && self.max.is_none()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct FprimeLimits {
+    warning: FprimeBandLimits,
+    distress: FprimeBandLimits,
+    critical: FprimeBandLimits,
+}
+
+impl FprimeLimits {
+    fn is_empty(self) -> bool {
+        self.warning.is_empty() && self.distress.is_empty() && self.critical.is_empty()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FprimeChannel {
+    id: u64,
+    name: String,
+    ty: FprimeFieldType,
+    unit: Option<String>,
+    annotation: Option<String>,
+    limits: FprimeLimits,
+}
+
+/// Converts a NASA F Prime (FPP/F') JSON telemetry dictionary into an OMG XTCE 1.2 XML string.
+///
+/// # Errors
+///
+/// Returns a descriptive error if the input is not valid JSON, is missing `telemetryChannels`,
+/// or contains an unsupported or malformed channel or enum type definition.
+pub fn fprime_to_xtce(input: &str) -> Result<String, String> {
+    let root: serde_json::Value =
+        serde_json::from_str(input).map_err(|e| format!("invalid F Prime JSON: {e}"))?;
+    let obj = root
+        .as_object()
+        .ok_or_else(|| "F Prime dictionary root must be a JSON object".to_owned())?;
+
+    let deployment_raw = obj
+        .get("metadata")
+        .and_then(|m| m.get("deploymentName"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("FPrime_Deployment");
+    let deployment_name = sanitize_xtce_name(deployment_raw);
+
+    let enums = parse_fprime_enums(obj.get("typeDefinitions"))?;
+    let channels = parse_fprime_channels(obj.get("telemetryChannels"), &enums)?;
+    if channels.is_empty() {
+        return Err("no telemetryChannels found in F Prime dictionary".to_owned());
+    }
+
+    Ok(emit_xtce_from_fprime(&deployment_name, &channels))
+}
+
+fn parse_fprime_enums(
+    type_defs: Option<&serde_json::Value>,
+) -> Result<BTreeMap<String, FprimeEnumDef>, String> {
+    let mut enums = BTreeMap::new();
+    let Some(list) = type_defs.and_then(serde_json::Value::as_array) else {
+        return Ok(enums);
+    };
+
+    for (idx, def) in list.iter().enumerate() {
+        if let Some((qname, enum_def)) = parse_fprime_enum_def(idx, def)? {
+            enums.insert(qname, enum_def);
+        }
+    }
+
+    Ok(enums)
+}
+
+fn parse_fprime_enum_def(
+    idx: usize,
+    def: &serde_json::Value,
+) -> Result<Option<(String, FprimeEnumDef)>, String> {
+    let kind = def
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if !kind.eq_ignore_ascii_case("enum") {
+        return Ok(None);
+    }
+    let qname = def
+        .get("qualifiedName")
+        .or_else(|| def.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| format!("typeDefinitions[{idx}]: enum missing qualifiedName/name"))?;
+
+    let repr = parse_fprime_enum_repr(def.get("representationType"), qname)?;
+    let raw_consts = def
+        .get("enumeratedConstants")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| {
+            format!("typeDefinitions[{idx}] ({qname}): enum missing enumeratedConstants array")
+        })?;
+
+    let mut constants = Vec::with_capacity(raw_consts.len());
+    for (cidx, c) in raw_consts.iter().enumerate() {
+        constants.push(parse_fprime_enum_constant(idx, qname, cidx, c)?);
+    }
+
+    Ok(Some((qname.to_owned(), FprimeEnumDef { repr, constants })))
+}
+
+fn parse_fprime_enum_constant(
+    enum_idx: usize,
+    qname: &str,
+    cidx: usize,
+    c: &serde_json::Value,
+) -> Result<(String, i128), String> {
+    let cname = c
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            format!(
+                "typeDefinitions[{enum_idx}] ({qname}).enumeratedConstants[{cidx}] missing name"
+            )
+        })?;
+    let cval = c.get("value").and_then(parse_json_i128).ok_or_else(|| {
+        format!(
+            "typeDefinitions[{enum_idx}] ({qname}).enumeratedConstants[{cidx}] ({cname}) missing integer value"
+        )
+    })?;
+    Ok((cname.to_owned(), cval))
+}
+
+fn parse_fprime_enum_repr(
+    repr_val: Option<&serde_json::Value>,
+    enum_name: &str,
+) -> Result<IntSpec, String> {
+    let Some(val) = repr_val else {
+        return Ok(IntSpec {
+            bits: 8,
+            signed: false,
+        });
+    };
+    let type_name = val
+        .as_str()
+        .or_else(|| val.get("name").and_then(serde_json::Value::as_str))
+        .ok_or_else(|| format!("enum {enum_name}: invalid representationType"))?;
+    parse_int_spec(type_name)
+        .ok_or_else(|| format!("enum {enum_name}: unsupported representationType {type_name:?}"))
+}
+
+fn parse_fprime_channels(
+    channels_val: Option<&serde_json::Value>,
+    enums: &BTreeMap<String, FprimeEnumDef>,
+) -> Result<Vec<FprimeChannel>, String> {
+    let list = channels_val
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "F Prime dictionary missing telemetryChannels array".to_owned())?;
+
+    let mut channels = Vec::with_capacity(list.len());
+    for (idx, ch) in list.iter().enumerate() {
+        channels.push(parse_fprime_channel(idx, ch, enums)?);
+    }
+
+    Ok(channels)
+}
+
+fn parse_fprime_channel(
+    idx: usize,
+    ch: &serde_json::Value,
+    enums: &BTreeMap<String, FprimeEnumDef>,
+) -> Result<FprimeChannel, String> {
+    let raw_name = ch
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| format!("telemetryChannels[{idx}]: missing name"))?;
+    let name = sanitize_xtce_name(raw_name);
+    let id = ch
+        .get("id")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(idx as u64);
+    let type_obj = ch
+        .get("type")
+        .ok_or_else(|| format!("telemetryChannels[{idx}] ({raw_name}): missing type"))?;
+    let ty = parse_fprime_field_type(type_obj, raw_name, enums)?;
+    let unit = ch.get("units").and_then(parse_fprime_units);
+    let annotation = ch
+        .get("annotation")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let limits = parse_fprime_limits(ch.get("limit"));
+
+    Ok(FprimeChannel {
+        id,
+        name,
+        ty,
+        unit,
+        annotation,
+        limits,
+    })
+}
+
+fn parse_fprime_field_type(
+    type_obj: &serde_json::Value,
+    channel_name: &str,
+    enums: &BTreeMap<String, FprimeEnumDef>,
+) -> Result<FprimeFieldType, String> {
+    let kind = type_obj
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let name = type_obj
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+
+    match kind.as_str() {
+        "integer" => parse_int_spec(name)
+            .map(FprimeFieldType::Int)
+            .ok_or_else(|| format!("channel {channel_name}: unsupported integer type {name:?}")),
+        "float" => parse_float_bits(name)
+            .map(FprimeFieldType::Float)
+            .ok_or_else(|| format!("channel {channel_name}: unsupported float type {name:?}")),
+        "bool" | "boolean" => Ok(FprimeFieldType::Bool),
+        "string" => {
+            let size = type_obj
+                .get("size")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(32);
+            if size == 0 {
+                return Err(format!("channel {channel_name}: string size must be > 0"));
+            }
+            let size_u32 = u32::try_from(size)
+                .map_err(|_| format!("channel {channel_name}: string size {size} too large"))?;
+            Ok(FprimeFieldType::StringBytes(size_u32))
+        }
+        "enum" | "qualifiedidentifier" => {
+            let def = resolve_fprime_enum(name, enums).ok_or_else(|| {
+                format!("channel {channel_name}: enum type {name:?} not found in typeDefinitions")
+            })?;
+            Ok(FprimeFieldType::Enum(def.clone()))
+        }
+        _ => {
+            if let Some(int_spec) = parse_int_spec(name) {
+                Ok(FprimeFieldType::Int(int_spec))
+            } else if let Some(bits) = parse_float_bits(name) {
+                Ok(FprimeFieldType::Float(bits))
+            } else if name.eq_ignore_ascii_case("bool") {
+                Ok(FprimeFieldType::Bool)
+            } else if let Some(def) = resolve_fprime_enum(name, enums) {
+                Ok(FprimeFieldType::Enum(def.clone()))
+            } else {
+                Err(format!(
+                    "channel {channel_name}: unsupported F Prime type kind={kind:?} name={name:?}"
+                ))
+            }
+        }
+    }
+}
+
+fn resolve_fprime_enum<'a>(
+    name: &str,
+    enums: &'a BTreeMap<String, FprimeEnumDef>,
+) -> Option<&'a FprimeEnumDef> {
+    if let Some(def) = enums.get(name) {
+        return Some(def);
+    }
+    let suffix = format!(".{name}");
+    enums
+        .iter()
+        .find(|(qname, _)| qname.ends_with(&suffix))
+        .map(|(_, def)| def)
+}
+
+fn parse_int_spec(name: &str) -> Option<IntSpec> {
+    match name {
+        "U8" => Some(IntSpec {
+            bits: 8,
+            signed: false,
+        }),
+        "I8" => Some(IntSpec {
+            bits: 8,
+            signed: true,
+        }),
+        "U16" => Some(IntSpec {
+            bits: 16,
+            signed: false,
+        }),
+        "I16" => Some(IntSpec {
+            bits: 16,
+            signed: true,
+        }),
+        "U32" => Some(IntSpec {
+            bits: 32,
+            signed: false,
+        }),
+        "I32" => Some(IntSpec {
+            bits: 32,
+            signed: true,
+        }),
+        "U64" => Some(IntSpec {
+            bits: 64,
+            signed: false,
+        }),
+        "I64" => Some(IntSpec {
+            bits: 64,
+            signed: true,
+        }),
+        _ => None,
+    }
+}
+
+fn parse_float_bits(name: &str) -> Option<u32> {
+    match name {
+        "F32" => Some(32),
+        "F64" => Some(64),
+        _ => None,
+    }
+}
+
+fn parse_json_i128(val: &serde_json::Value) -> Option<i128> {
+    if let Some(i) = val.as_i64() {
+        Some(i128::from(i))
+    } else {
+        val.as_u64().map(i128::from)
+    }
+}
+
+fn parse_fprime_units(val: &serde_json::Value) -> Option<String> {
+    let raw = val
+        .as_str()
+        .or_else(|| val.get("abbreviation").and_then(serde_json::Value::as_str))
+        .or_else(|| val.get("name").and_then(serde_json::Value::as_str))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn parse_fprime_limits(limit_val: Option<&serde_json::Value>) -> FprimeLimits {
+    let mut limits = FprimeLimits::default();
+    let Some(obj) = limit_val.and_then(serde_json::Value::as_object) else {
+        return limits;
+    };
+
+    if let Some(low) = obj.get("low").and_then(serde_json::Value::as_object) {
+        limits.warning.min = low.get("yellow").and_then(serde_json::Value::as_f64);
+        limits.distress.min = low.get("orange").and_then(serde_json::Value::as_f64);
+        limits.critical.min = low.get("red").and_then(serde_json::Value::as_f64);
+    }
+    if let Some(high) = obj.get("high").and_then(serde_json::Value::as_object) {
+        limits.warning.max = high.get("yellow").and_then(serde_json::Value::as_f64);
+        limits.distress.max = high.get("orange").and_then(serde_json::Value::as_f64);
+        limits.critical.max = high.get("red").and_then(serde_json::Value::as_f64);
+    }
+
+    limits
+}
+
+fn sanitize_xtce_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "Unnamed".to_owned()
+    } else {
+        out
+    }
+}
+
+fn emit_xtce_from_fprime(deployment_name: &str, channels: &[FprimeChannel]) -> String {
+    let has_base = channels.len() > 1;
+    let base_name = format!("{deployment_name}_BasePacket");
+
+    let mut out = String::with_capacity(4096);
+    let _ = writeln!(out, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+    let _ = write!(
+        out,
+        "<xtce:SpaceSystem xmlns:xtce=\"http://www.omg.org/spec/XTCE/20180204\" name=\""
+    );
+    push_xml_escaped(&mut out, deployment_name);
+    let _ = writeln!(out, "\">");
+    let _ = writeln!(out, "  <xtce:TelemetryMetaData>");
+
+    // 1. ParameterTypeSet
+    let _ = writeln!(out, "    <xtce:ParameterTypeSet>");
+    if has_base {
+        let _ = writeln!(
+            out,
+            "      <xtce:IntegerParameterType name=\"PKT_ID_Type\" signed=\"false\">"
+        );
+        let _ = writeln!(
+            out,
+            "        <xtce:IntegerDataEncoding sizeInBits=\"16\" encoding=\"unsigned\" byteOrder=\"mostSignificantByteFirst\"/>"
+        );
+        let _ = writeln!(out, "      </xtce:IntegerParameterType>");
+    }
+    let mut type_name = String::with_capacity(64);
+    for ch in channels {
+        type_name.clear();
+        type_name.push_str(&ch.name);
+        type_name.push_str("_Type");
+        append_fprime_parameter_type_xml(&mut out, ch, &type_name);
+    }
+    let _ = writeln!(out, "    </xtce:ParameterTypeSet>");
+
+    // 2. ParameterSet
+    let _ = writeln!(out, "    <xtce:ParameterSet>");
+    if has_base {
+        let _ = writeln!(
+            out,
+            "      <xtce:Parameter name=\"PKT_ID\" parameterTypeRef=\"PKT_ID_Type\"/>"
+        );
+    }
+    for ch in channels {
+        type_name.clear();
+        type_name.push_str(&ch.name);
+        type_name.push_str("_Type");
+        append_parameter_xml(&mut out, &ch.name, &type_name, ch.annotation.as_deref());
+    }
+    let _ = writeln!(out, "    </xtce:ParameterSet>");
+
+    // 3. ContainerSet
+    let _ = writeln!(out, "    <xtce:ContainerSet>");
+    if has_base {
+        let _ = write!(out, "      <xtce:SequenceContainer name=\"");
+        push_xml_escaped(&mut out, &base_name);
+        let _ = writeln!(out, "\" abstract=\"true\">");
+        let _ = writeln!(out, "        <xtce:EntryList>");
+        let _ = writeln!(
+            out,
+            "          <xtce:ParameterRefEntry parameterRef=\"PKT_ID\"/>"
+        );
+        let _ = writeln!(out, "        </xtce:EntryList>");
+        let _ = writeln!(out, "      </xtce:SequenceContainer>");
+    }
+
+    for ch in channels {
+        let _ = write!(out, "      <xtce:SequenceContainer name=\"");
+        push_xml_escaped(&mut out, &ch.name);
+        let _ = write!(out, "_Packet");
+        if let Some(desc) = ch.annotation.as_deref() {
+            let _ = write!(out, "\" shortDescription=\"");
+            push_xml_escaped(&mut out, desc);
+        }
+        let _ = writeln!(out, "\">");
+        if has_base {
+            let _ = write!(out, "        <xtce:BaseContainer containerRef=\"");
+            push_xml_escaped(&mut out, &base_name);
+            let _ = writeln!(out, "\">");
+            let _ = writeln!(out, "          <xtce:RestrictionCriteria>");
+            let _ = writeln!(
+                out,
+                "            <xtce:Comparison parameterRef=\"PKT_ID\" value=\"{}\" useCalibratedValue=\"false\"/>",
+                ch.id
+            );
+            let _ = writeln!(out, "          </xtce:RestrictionCriteria>");
+            let _ = writeln!(out, "        </xtce:BaseContainer>");
+        }
+        let _ = writeln!(out, "        <xtce:EntryList>");
+        append_entry_xml(&mut out, &ch.name, None);
+        let _ = writeln!(out, "        </xtce:EntryList>");
+        let _ = writeln!(out, "      </xtce:SequenceContainer>");
+    }
+
+    let _ = writeln!(out, "    </xtce:ContainerSet>");
+    let _ = writeln!(out, "  </xtce:TelemetryMetaData>");
+    let _ = writeln!(out, "</xtce:SpaceSystem>");
+    out
+}
+
+fn append_fprime_parameter_type_xml(out: &mut String, ch: &FprimeChannel, type_name: &str) {
+    match &ch.ty {
+        FprimeFieldType::Int(spec) => {
+            let signed = if spec.signed { "true" } else { "false" };
+            let coding = if spec.signed {
+                "twosComplement"
+            } else {
+                "unsigned"
+            };
+            let _ = write!(out, "      <xtce:IntegerParameterType name=\"");
+            push_xml_escaped(out, type_name);
+            let _ = writeln!(out, "\" signed=\"{signed}\">");
+            append_units_xml(out, ch.unit.as_deref());
+            let _ = writeln!(
+                out,
+                "        <xtce:IntegerDataEncoding sizeInBits=\"{}\" encoding=\"{coding}\" byteOrder=\"mostSignificantByteFirst\"/>",
+                spec.bits
+            );
+            append_fprime_limits_xml(out, &ch.limits);
+            let _ = writeln!(out, "      </xtce:IntegerParameterType>");
+        }
+        FprimeFieldType::Float(bits) => {
+            let _ = write!(out, "      <xtce:FloatParameterType name=\"");
+            push_xml_escaped(out, type_name);
+            let _ = writeln!(out, "\" sizeInBits=\"{bits}\">");
+            append_units_xml(out, ch.unit.as_deref());
+            let _ = writeln!(
+                out,
+                "        <xtce:FloatDataEncoding sizeInBits=\"{bits}\" encoding=\"IEEE754_1985\" byteOrder=\"mostSignificantByteFirst\"/>"
+            );
+            append_fprime_limits_xml(out, &ch.limits);
+            let _ = writeln!(out, "      </xtce:FloatParameterType>");
+        }
+        FprimeFieldType::Bool => {
+            let _ = write!(out, "      <xtce:BooleanParameterType name=\"");
+            push_xml_escaped(out, type_name);
+            let _ = writeln!(out, "\" zeroStringValue=\"false\" oneStringValue=\"true\">");
+            append_units_xml(out, ch.unit.as_deref());
+            let _ = writeln!(
+                out,
+                "        <xtce:IntegerDataEncoding sizeInBits=\"8\" encoding=\"unsigned\" byteOrder=\"mostSignificantByteFirst\"/>"
+            );
+            let _ = writeln!(out, "      </xtce:BooleanParameterType>");
+        }
+        FprimeFieldType::StringBytes(size_bytes) => {
+            let bits = size_bytes.saturating_mul(8);
+            let _ = write!(out, "      <xtce:StringParameterType name=\"");
+            push_xml_escaped(out, type_name);
+            let _ = writeln!(out, "\">");
+            append_units_xml(out, ch.unit.as_deref());
+            let _ = writeln!(out, "        <xtce:StringDataEncoding encoding=\"UTF-8\">");
+            let _ = writeln!(
+                out,
+                "          <xtce:SizeInBits><xtce:Fixed><xtce:FixedValue>{bits}</xtce:FixedValue></xtce:Fixed></xtce:SizeInBits>"
+            );
+            let _ = writeln!(out, "        </xtce:StringDataEncoding>");
+            let _ = writeln!(out, "      </xtce:StringParameterType>");
+        }
+        FprimeFieldType::Enum(def) => {
+            let coding = if def.repr.signed {
+                "twosComplement"
+            } else {
+                "unsigned"
+            };
+            let _ = write!(out, "      <xtce:EnumeratedParameterType name=\"");
+            push_xml_escaped(out, type_name);
+            let _ = writeln!(out, "\">");
+            append_units_xml(out, ch.unit.as_deref());
+            let _ = writeln!(
+                out,
+                "        <xtce:IntegerDataEncoding sizeInBits=\"{}\" encoding=\"{coding}\" byteOrder=\"mostSignificantByteFirst\"/>",
+                def.repr.bits
+            );
+            let _ = writeln!(out, "        <xtce:EnumerationList>");
+            for (label, val) in &def.constants {
+                let _ = write!(out, "          <xtce:Enumeration value=\"{val}\" label=\"");
+                push_xml_escaped(out, label);
+                let _ = writeln!(out, "\"/>");
+            }
+            let _ = writeln!(out, "        </xtce:EnumerationList>");
+            let _ = writeln!(out, "      </xtce:EnumeratedParameterType>");
+        }
+    }
+}
+
+fn append_fprime_limits_xml(out: &mut String, limits: &FprimeLimits) {
+    if limits.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "        <xtce:DefaultAlarm>");
+    let _ = writeln!(out, "          <xtce:StaticAlarmRanges>");
+    append_fprime_band_xml(out, "WarningRange", limits.warning);
+    append_fprime_band_xml(out, "DistressRange", limits.distress);
+    append_fprime_band_xml(out, "CriticalRange", limits.critical);
+    let _ = writeln!(out, "          </xtce:StaticAlarmRanges>");
+    let _ = writeln!(out, "        </xtce:DefaultAlarm>");
+}
+
+fn append_fprime_band_xml(out: &mut String, tag: &str, band: FprimeBandLimits) {
+    if band.is_empty() {
+        return;
+    }
+    let _ = write!(out, "            <xtce:{tag}");
+    if let Some(min) = band.min {
+        let _ = write!(out, " minInclusive=\"{min}\"");
+    }
+    if let Some(max) = band.max {
+        let _ = write!(out, " maxInclusive=\"{max}\"");
+    }
+    let _ = writeln!(out, "/>");
+}
+
 #[cfg(test)]
 mod tests {
     use xtce_decode::{AlarmLevel, Decoder};
     use xtce_model::XtceDb;
 
-    use super::cosmos_to_xtce;
+    use super::{cosmos_to_xtce, fprime_to_xtce};
 
     const SAMPLE_COSMOS: &str = r#"
 # OpenC3 COSMOS CubeSat Telemetry Definition
@@ -841,5 +1472,170 @@ TELEMETRY CUBESAT ADCS_PKT BIG_ENDIAN "ADCS Attitude Packet"
                 .abs()
                 < 1e-6
         );
+    }
+
+    const SAMPLE_FPRIME: &str = r#"{
+  "metadata": {
+    "deploymentName": "Ref.CubeSat"
+  },
+  "typeDefinitions": [
+    {
+      "kind": "enum",
+      "qualifiedName": "Ref.SpacecraftMode",
+      "representationType": { "kind": "integer", "name": "U8" },
+      "enumeratedConstants": [
+        { "name": "SAFE", "value": 0 },
+        { "name": "NOMINAL", "value": 1 },
+        { "name": "SCIENCE", "value": 2 }
+      ]
+    }
+  ],
+  "telemetryChannels": [
+    {
+      "id": 100,
+      "name": "EPS.BusVoltage",
+      "type": { "kind": "float", "name": "F32" },
+      "units": "V",
+      "annotation": "Main power bus voltage",
+      "limit": {
+        "low": { "yellow": 24.5, "red": 22.0 },
+        "high": { "yellow": 30.5, "red": 32.0 }
+      }
+    },
+    {
+      "id": 101,
+      "name": "CDH.Mode",
+      "type": { "kind": "enum", "name": "Ref.SpacecraftMode" },
+      "annotation": "Active flight software mode"
+    },
+    {
+      "id": 102,
+      "name": "CDH.Uptime",
+      "type": { "kind": "integer", "name": "U32" },
+      "units": "s"
+    },
+    {
+      "id": 103,
+      "name": "CDH.WatchdogOk",
+      "type": { "kind": "bool", "name": "bool" }
+    },
+    {
+      "id": 104,
+      "name": "CDH.Banner",
+      "type": { "kind": "string", "name": "string", "size": 8 }
+    }
+  ]
+}"#;
+
+    #[test]
+    fn imports_fprime_json_to_valid_xtce_and_decodes_packets_with_alarms() {
+        let xml = fprime_to_xtce(SAMPLE_FPRIME).expect("converts F Prime JSON to XTCE");
+        let db = XtceDb::from_xml(&xml).expect("F Prime XTCE loads cleanly");
+        assert!(db.unsupported().is_empty(), "{:?}", db.unsupported());
+
+        let decoder = Decoder::new(&db).expect("builds decoder");
+
+        // EPS.BusVoltage = 23.0 V -> Warning (below 24.5, above 22.0).
+        let mut warn_pkt = Vec::from(100u16.to_be_bytes());
+        warn_pkt.extend_from_slice(&23.0_f32.to_be_bytes());
+        let decoded_warn = decoder.decode(&warn_pkt).expect("decodes warning voltage");
+        assert_eq!(
+            db.name(
+                db.container(decoded_warn.container())
+                    .expect("container")
+                    .name
+            ),
+            "EPS_BusVoltage_Packet"
+        );
+        let v_warn = decoded_warn
+            .get_by_name("EPS_BusVoltage")
+            .expect("EPS_BusVoltage");
+        assert!((v_warn.eng.as_f64().expect("f64") - 23.0).abs() < 1e-6);
+        assert_eq!(v_warn.alarm_level(&db), AlarmLevel::Warning);
+
+        // EPS.BusVoltage = 33.5 V -> Critical (above 32.0).
+        let mut crit_pkt = Vec::from(100u16.to_be_bytes());
+        crit_pkt.extend_from_slice(&33.5_f32.to_be_bytes());
+        let decoded_crit = decoder.decode(&crit_pkt).expect("decodes critical voltage");
+        let v_crit = decoded_crit
+            .get_by_name("EPS_BusVoltage")
+            .expect("EPS_BusVoltage");
+        assert_eq!(v_crit.alarm_level(&db), AlarmLevel::Critical);
+
+        // CDH.Mode = 2 -> "SCIENCE".
+        let mode_pkt = [0x00, 101, 2];
+        let decoded_mode = decoder.decode(&mode_pkt).expect("decodes enum mode");
+        assert_eq!(
+            decoded_mode
+                .get_by_name("CDH_Mode")
+                .expect("CDH_Mode")
+                .eng
+                .as_str(),
+            Some("SCIENCE")
+        );
+
+        // CDH.Uptime = 4242.
+        let mut uptime_pkt = Vec::from(102u16.to_be_bytes());
+        uptime_pkt.extend_from_slice(&4242u32.to_be_bytes());
+        let decoded_uptime = decoder.decode(&uptime_pkt).expect("decodes uptime");
+        assert_eq!(
+            decoded_uptime
+                .get_by_name("CDH_Uptime")
+                .expect("CDH_Uptime")
+                .eng
+                .as_f64(),
+            Some(4242.0)
+        );
+
+        // CDH.WatchdogOk = true.
+        let bool_pkt = [0x00, 103, 1];
+        let decoded_bool = decoder.decode(&bool_pkt).expect("decodes bool");
+        assert_eq!(
+            decoded_bool
+                .get_by_name("CDH_WatchdogOk")
+                .expect("CDH_WatchdogOk")
+                .eng
+                .to_string(),
+            "true"
+        );
+
+        // CDH.Banner = "FPRIME!\0" (8 bytes).
+        let mut str_pkt = Vec::from(104u16.to_be_bytes());
+        str_pkt.extend_from_slice(b"FPRIME!\0");
+        let decoded_str = decoder.decode(&str_pkt).expect("decodes string");
+        assert_eq!(
+            decoded_str
+                .get_by_name("CDH_Banner")
+                .expect("CDH_Banner")
+                .eng
+                .as_str(),
+            Some("FPRIME!\0")
+        );
+    }
+
+    #[test]
+    fn imports_single_channel_fprime_without_base_container() {
+        const SINGLE: &str = r#"{
+  "metadata": { "deploymentName": "Single" },
+  "telemetryChannels": [
+    {
+      "name": "TempC",
+      "type": { "kind": "integer", "name": "I16" },
+      "units": "C",
+      "limit": { "high": { "yellow": 40, "red": 55 } }
+    }
+  ]
+}"#;
+        let xml = fprime_to_xtce(SINGLE).expect("converts single-channel F Prime JSON");
+        assert!(!xml.contains("BasePacket"));
+        let db = XtceDb::from_xml(&xml).expect("loads cleanly");
+        assert!(db.unsupported().is_empty(), "{:?}", db.unsupported());
+
+        let decoder = Decoder::new(&db).expect("builds decoder");
+        let raw = 45i16.to_be_bytes();
+        let pkt = decoder.decode(&raw).expect("decodes single channel");
+        let temp = pkt.get_by_name("TempC").expect("TempC");
+        assert_eq!(temp.eng.as_f64(), Some(45.0));
+        assert_eq!(temp.alarm_level(&db), AlarmLevel::Warning);
     }
 }
