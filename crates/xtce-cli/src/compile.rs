@@ -258,21 +258,21 @@ pub fn emit_dashboard_config(db: &XtceDb) -> String {
     let _ = writeln!(out, "  \"theme\": \"orbittrack-dark\",");
     let _ = writeln!(out, "  \"panels\": [");
 
-    let numeric_params: Vec<(&str, &str)> = db
+    let numeric_params: Vec<(&str, &str, Option<xtce_model::AlarmRanges>)> = db
         .parameters()
         .iter()
         .filter_map(|p| {
             let ty = db.parameter_type(p.type_id)?;
             match &ty.encoding {
                 DataEncoding::Integer(_) | DataEncoding::Float(_) => {
-                    Some((db.name(p.name), ty.kind.label()))
+                    Some((db.name(p.name), ty.kind.label(), ty.default_alarm))
                 }
                 _ => None,
             }
         })
         .collect();
 
-    for (idx, (p_name, kind)) in numeric_params.iter().enumerate() {
+    for (idx, (p_name, kind, alarms)) in numeric_params.iter().enumerate() {
         let comma = if idx + 1 < numeric_params.len() {
             ","
         } else {
@@ -283,15 +283,60 @@ pub fn emit_dashboard_config(db: &XtceDb) -> String {
         } else {
             "timeseries-chart"
         };
-        let _ = writeln!(
-            out,
-            "    {{\"parameter\": {p_name:?}, \"widget\": {widget:?}}}{comma}"
-        );
+        append_dashboard_panel(&mut out, p_name, widget, alarms.as_ref(), comma);
     }
 
     let _ = writeln!(out, "  ]");
     let _ = writeln!(out, "}}");
     out
+}
+
+fn append_dashboard_panel(
+    out: &mut String,
+    p_name: &str,
+    widget: &str,
+    alarms: Option<&xtce_model::AlarmRanges>,
+    comma: &str,
+) {
+    let _ = write!(
+        out,
+        "    {{\"parameter\": {p_name:?}, \"widget\": {widget:?}"
+    );
+    if let Some(ranges) = alarms {
+        if !ranges.is_empty() {
+            out.push_str(", \"alarms\": {");
+            let mut first = true;
+            for (level, range) in ranges.iter() {
+                if !first {
+                    out.push_str(", ");
+                }
+                first = false;
+                let key = match level {
+                    xtce_model::AlarmLevel::Normal => "normal",
+                    xtce_model::AlarmLevel::Watch => "watch",
+                    xtce_model::AlarmLevel::Warning => "warning",
+                    xtce_model::AlarmLevel::Distress => "distress",
+                    xtce_model::AlarmLevel::Critical => "critical",
+                    xtce_model::AlarmLevel::Severe => "severe",
+                };
+                let _ = write!(out, "\"{key}\": {{");
+                let mut bound_first = true;
+                if let Some(min) = range.min_inclusive.or(range.min_exclusive) {
+                    let _ = write!(out, "\"min\": {min}");
+                    bound_first = false;
+                }
+                if let Some(max) = range.max_inclusive.or(range.max_exclusive) {
+                    if !bound_first {
+                        out.push_str(", ");
+                    }
+                    let _ = write!(out, "\"max\": {max}");
+                }
+                out.push('}');
+            }
+            out.push('}');
+        }
+    }
+    let _ = writeln!(out, "}}{comma}");
 }
 
 /// Emits a standalone ANSI C99 / MISRA-C compatible header (`.h`) for `db`.
@@ -375,6 +420,35 @@ fn render_c_header(plan: &Plan) -> String {
     let _ = writeln!(out, "    return acc;");
     let _ = writeln!(out, "}}\n");
 
+    let _ = writeln!(
+        out,
+        "static inline void xtce_write_bits_be(uint8_t *buf, size_t bit_offset, uint32_t bit_width, uint64_t val) {{"
+    );
+    let _ = writeln!(out, "    for (uint32_t i = 0; i < bit_width; ++i) {{");
+    let _ = writeln!(out, "        size_t pos = bit_offset + (size_t)i;");
+    let _ = writeln!(out, "        uint32_t shift = bit_width - 1U - i;");
+    let _ = writeln!(
+        out,
+        "        uint8_t bit = (uint8_t)((val >> shift) & 1ULL);"
+    );
+    let _ = writeln!(
+        out,
+        "        uint8_t mask = (uint8_t)(1U << (7U - (pos & 7U)));"
+    );
+    let _ = writeln!(out, "        if (bit != 0U) {{");
+    let _ = writeln!(
+        out,
+        "            buf[pos >> 3U] = (uint8_t)(buf[pos >> 3U] | mask);"
+    );
+    let _ = writeln!(out, "        }} else {{");
+    let _ = writeln!(
+        out,
+        "            buf[pos >> 3U] = (uint8_t)(buf[pos >> 3U] & (uint8_t)(~mask));"
+    );
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "}}\n");
+
     for container in &plan.containers {
         append_c_container(&mut out, container);
     }
@@ -402,11 +476,24 @@ fn append_c_container(out: &mut String, container: &ContainerPlan) {
         byte_len
     );
     let _ = writeln!(out, "typedef struct {{");
-    for field in &container.fields {
-        let c_ty = c_field_type(&field.repr, field.width.fixed().unwrap_or(32));
-        let _ = writeln!(out, "    {c_ty} {};", field.ident);
+    if container.fields.is_empty() {
+        let _ = writeln!(out, "    uint8_t _reserved;");
+    } else {
+        for field in &container.fields {
+            let c_ty = c_field_type(&field.repr, field.width.fixed().unwrap_or(32));
+            let _ = writeln!(out, "    {c_ty} {};", field.ident);
+        }
     }
-    let _ = writeln!(out, "}} xtce_{c_name}_t;\n");
+    let _ = writeln!(out, "}} xtce_{c_name}_t;");
+    let _ = writeln!(
+        out,
+        "#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L"
+    );
+    let _ = writeln!(
+        out,
+        "_Static_assert(sizeof(xtce_{c_name}_t) > 0U, \"valid struct\");"
+    );
+    let _ = writeln!(out, "#endif\n");
 
     let _ = writeln!(
         out,
@@ -420,6 +507,31 @@ fn append_c_container(out: &mut String, container: &ContainerPlan) {
         append_c_field_decode(out, field);
     }
     let _ = writeln!(out, "    return true;");
+    let _ = writeln!(out, "}}\n");
+
+    let _ = writeln!(
+        out,
+        "static inline size_t xtce_encode_{c_name}(const xtce_{c_name}_t *in, uint8_t *buf, size_t cap) {{"
+    );
+    let _ = writeln!(
+        out,
+        "    if ((in == NULL) || (buf == NULL) || (cap < {byte_len}U)) {{ return 0U; }}"
+    );
+    if byte_len > 0 {
+        let _ = writeln!(out, "    for (size_t i = 0U; i < {byte_len}U; ++i) {{");
+        let _ = writeln!(out, "        buf[i] = 0U;");
+        let _ = writeln!(out, "    }}");
+    }
+    let mut wrote_any = false;
+    for field in &container.fields {
+        if append_c_field_encode(out, field) {
+            wrote_any = true;
+        }
+    }
+    if !wrote_any {
+        let _ = writeln!(out, "    (void)in;");
+    }
+    let _ = writeln!(out, "    return {byte_len}U;");
     let _ = writeln!(out, "}}\n");
 }
 
@@ -471,6 +583,26 @@ fn append_c_field_decode(out: &mut String, field: &Field) {
             field.ident
         );
     }
+}
+
+fn append_c_field_encode(out: &mut String, field: &Field) -> bool {
+    let Some((bit_offset, bit_width)) = field.static_span() else {
+        return false;
+    };
+    if matches!(field.repr, Repr::Bool) {
+        let _ = writeln!(
+            out,
+            "    xtce_write_bits_be(buf, {bit_offset}U, {bit_width}U, in->{} ? 1ULL : 0ULL);",
+            field.ident
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "    xtce_write_bits_be(buf, {bit_offset}U, {bit_width}U, (uint64_t)in->{});",
+            field.ident
+        );
+    }
+    true
 }
 
 /// Emits a zero-dependency Python 3 telemetry & telecommand decoder/encoder module (`.py`) for `db`.
@@ -607,10 +739,43 @@ mod tests {
 
         let c_hdr = emit_c_header(&db, None).expect("emits C99 header");
         assert!(c_hdr.contains("xtce_crc16_ccitt"));
+        assert!(c_hdr.contains("xtce_write_bits_be"));
         assert!(c_hdr.contains("xtce_decode_tm_3_25_obchousekeeping"));
+        assert!(c_hdr.contains("xtce_encode_tm_3_25_obchousekeeping"));
+        assert!(c_hdr.contains("_Static_assert"));
 
         let py_mod = emit_python_module(&db, None).expect("emits Python module");
         assert!(py_mod.contains("def crc16_ccitt(data: bytes) -> int:"));
         assert!(py_mod.contains("XTCE_NAME = \"TM_3_25_ObcHousekeeping\""));
+    }
+
+    #[test]
+    fn dashboard_config_emits_static_alarm_ranges() {
+        let xml = r#"<xtce:SpaceSystem xmlns:xtce="http://www.omg.org/spec/XTCE/20180204" name="Sat">
+          <xtce:TelemetryMetaData>
+            <xtce:ParameterTypeSet>
+              <xtce:IntegerParameterType name="VbusType">
+                <xtce:IntegerDataEncoding sizeInBits="16" encoding="unsigned"/>
+                <xtce:DefaultAlarm>
+                  <xtce:StaticAlarmRanges>
+                    <xtce:WarningRange minInclusive="24.5" maxInclusive="30.5"/>
+                    <xtce:CriticalRange minInclusive="22" maxInclusive="32"/>
+                  </xtce:StaticAlarmRanges>
+                </xtce:DefaultAlarm>
+              </xtce:IntegerParameterType>
+            </xtce:ParameterTypeSet>
+            <xtce:ParameterSet>
+              <xtce:Parameter name="VBUS" parameterTypeRef="VbusType"/>
+            </xtce:ParameterSet>
+            <xtce:ContainerSet>
+              <xtce:SequenceContainer name="Pkt">
+                <xtce:EntryList><xtce:ParameterRefEntry parameterRef="VBUS"/></xtce:EntryList>
+              </xtce:SequenceContainer>
+            </xtce:ContainerSet>
+          </xtce:TelemetryMetaData>
+        </xtce:SpaceSystem>"#;
+        let db = XtceDb::from_xml(xml).expect("loads xml");
+        let dash = emit_dashboard_config(&db);
+        assert!(dash.contains("\"alarms\": {\"warning\": {\"min\": 24.5, \"max\": 30.5}, \"critical\": {\"min\": 22, \"max\": 32}}"));
     }
 }

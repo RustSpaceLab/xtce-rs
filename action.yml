@@ -1,0 +1,108 @@
+name: "XTCE Mission Database CI Gate"
+description: "Validate OMG XTCE 1.2 spacecraft telemetry & telecommand definitions and post semantic bit-layout diff tables to GitHub Actions Step Summaries."
+author: "RustSpaceLab"
+
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  definition:
+    description: "Path to the candidate OMG XTCE 1.2 XML definition file to validate."
+    required: true
+  baseline:
+    description: "Optional baseline XTCE 1.2 XML file to compare against using `xtce diff` (e.g. previous release or base branch copy)."
+    required: false
+    default: ""
+  root:
+    description: "Optional explicit root SequenceContainer name."
+    required: false
+    default: ""
+  strict:
+    description: "Fail validation when warnings are present (`xtce validate --strict`)."
+    required: false
+    default: "false"
+  fail-on-breaking:
+    description: "Fail the workflow if `xtce diff` detects any BREAKING schema/bit-offset changes."
+    required: false
+    default: "true"
+  write-summary:
+    description: "Append the Markdown diff report to `$GITHUB_STEP_SUMMARY`."
+    required: false
+    default: "true"
+  xtce-version:
+    description: "Version of `xtce-cli` to install from crates.io (or `local` to build from the checked-out repository)."
+    required: false
+    default: "latest"
+
+outputs:
+  breaking-changes:
+    description: "Number of BREAKING changes detected by `xtce diff` (0 when baseline is omitted)."
+    value: ${{ steps.diff.outputs.breaking }}
+  markdown-report:
+    description: "Path to the generated Markdown diff report file."
+    value: ${{ steps.diff.outputs.report_path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Ensure `xtce` CLI is installed
+      shell: bash
+      run: |
+        if command -v xtce >/dev/null 2>&1; then
+          echo "Using pre-installed $(xtce --version)"
+          exit 0
+        fi
+        if [ "${{ inputs.xtce-version }}" = "local" ]; then
+          cargo build --release -p xtce-cli
+          echo "${PWD}/target/release" >> "$GITHUB_PATH"
+        elif [ "${{ inputs.xtce-version }}" = "latest" ]; then
+          cargo install xtce-cli --locked
+        else
+          cargo install xtce-cli --version "${{ inputs.xtce-version }}" --locked
+        fi
+
+    - name: Validate XTCE definition
+      shell: bash
+      run: |
+        ARGS=("${{ inputs.definition }}")
+        if [ -n "${{ inputs.root }}" ]; then
+          ARGS+=(--root "${{ inputs.root }}")
+        fi
+        if [ "${{ inputs.strict }}" = "true" ]; then
+          ARGS+=(--strict)
+        fi
+        xtce validate "${ARGS[@]}"
+
+    - name: Semantic XTCE diff
+      id: diff
+      shell: bash
+      run: |
+        REPORT_PATH="${RUNNER_TEMP:-/tmp}/xtce-diff-report.md"
+        echo "report_path=${REPORT_PATH}" >> "$GITHUB_OUTPUT"
+        if [ -z "${{ inputs.baseline }}" ]; then
+          echo "breaking=0" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        DIFF_ARGS=("${{ inputs.baseline }}" "${{ inputs.definition }}" --format markdown)
+        if [ -n "${{ inputs.root }}" ]; then
+          DIFF_ARGS+=(--root "${{ inputs.root }}")
+        fi
+        if [ "${{ inputs.fail-on-breaking }}" = "true" ]; then
+          DIFF_ARGS+=(--fail-on-breaking)
+        fi
+
+        set +e
+        xtce diff "${DIFF_ARGS[@]}" > "${REPORT_PATH}"
+        DIFF_EXIT=$?
+        set -e
+
+        cat "${REPORT_PATH}"
+        if [ "${{ inputs.write-summary }}" = "true" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          cat "${REPORT_PATH}" >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+        BREAKING_COUNT=$(grep -oE '[0-9]+ BREAKING' "${REPORT_PATH}" | head -n1 | awk '{print $1}' || true)
+        echo "breaking=${BREAKING_COUNT:-0}" >> "$GITHUB_OUTPUT"
+        exit "${DIFF_EXIT}"

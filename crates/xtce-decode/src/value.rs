@@ -9,7 +9,7 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use xtce_model::{ContainerId, ParamId, XtceDb, intern::FxHashMap};
+use xtce_model::{AlarmLevel, ContainerId, ParamId, XtceDb, intern::FxHashMap};
 
 /// A value exactly as encoded in the packet.
 #[derive(Clone, Debug, PartialEq)]
@@ -153,6 +153,42 @@ pub struct ParameterValue<'db, 'p> {
     pub bit_offset: usize,
     /// Width of the field, in bits.
     pub bit_width: usize,
+}
+
+impl ParameterValue<'_, '_> {
+    /// Returns `true` if this decoded value satisfies the parameter type's `<ValidRangeSet>`,
+    /// or if the type declares no valid range constraints.
+    #[must_use]
+    pub fn is_within_valid_range(&self, db: &XtceDb) -> bool {
+        let Some(ty) = db.type_of(self.parameter) else {
+            return true;
+        };
+        let Some(valid_range) = ty.valid_range.as_ref() else {
+            return true;
+        };
+        let sample = if valid_range.applies_to_calibrated {
+            self.eng.as_f64().or_else(|| self.raw.as_f64())
+        } else {
+            self.raw.as_f64()
+        };
+        sample.is_none_or(|val| valid_range.is_valid(val))
+    }
+
+    /// Evaluates the parameter type's `<DefaultAlarm><StaticAlarmRanges>` thresholds against
+    /// this decoded value.
+    #[must_use]
+    pub fn alarm_level(&self, db: &XtceDb) -> AlarmLevel {
+        let Some(ty) = db.type_of(self.parameter) else {
+            return AlarmLevel::Normal;
+        };
+        let Some(alarms) = ty.default_alarm.as_ref() else {
+            return AlarmLevel::Normal;
+        };
+        let Some(sample) = self.eng.as_f64().or_else(|| self.raw.as_f64()) else {
+            return AlarmLevel::Normal;
+        };
+        alarms.evaluate(sample)
+    }
 }
 
 /// The result of decoding one packet.
@@ -305,5 +341,92 @@ impl fmt::Debug for DecodedPacket<'_, '_> {
             .field("values", &self.values.len())
             .field("bits_consumed", &self.bits_consumed)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use xtce_model::{AlarmLevel, XtceDb};
+
+    use crate::Decoder;
+
+    const ALARM_XML: &str = r#"<xtce:SpaceSystem xmlns:xtce="http://www.omg.org/spec/XTCE/20180204" name="Sat">
+      <xtce:TelemetryMetaData>
+        <xtce:ParameterTypeSet>
+          <xtce:IntegerParameterType name="BusVoltageType">
+            <xtce:IntegerDataEncoding sizeInBits="16" encoding="unsigned">
+              <xtce:DefaultCalibrator>
+                <xtce:PolynomialCalibrator>
+                  <xtce:Term exponent="1" coefficient="0.001"/>
+                </xtce:PolynomialCalibrator>
+              </xtce:DefaultCalibrator>
+            </xtce:IntegerDataEncoding>
+            <xtce:ValidRangeSet validRangeAppliesToCalibrated="true">
+              <xtce:ValidRange minInclusive="18.0" maxInclusive="34.0"/>
+            </xtce:ValidRangeSet>
+            <xtce:DefaultAlarm>
+              <xtce:StaticAlarmRanges>
+                <xtce:WatchRange minInclusive="26.0" maxInclusive="29.5"/>
+                <xtce:WarningRange minInclusive="24.5" maxInclusive="30.5"/>
+                <xtce:CriticalRange minInclusive="22.0" maxInclusive="32.0"/>
+                <xtce:SevereRange minInclusive="20.0" maxInclusive="33.0"/>
+              </xtce:StaticAlarmRanges>
+            </xtce:DefaultAlarm>
+          </xtce:IntegerParameterType>
+        </xtce:ParameterTypeSet>
+        <xtce:ParameterSet>
+          <xtce:Parameter name="VBUS" parameterTypeRef="BusVoltageType"/>
+        </xtce:ParameterSet>
+        <xtce:ContainerSet>
+          <xtce:SequenceContainer name="Pkt">
+            <xtce:EntryList>
+              <xtce:ParameterRefEntry parameterRef="VBUS"/>
+            </xtce:EntryList>
+          </xtce:SequenceContainer>
+        </xtce:ContainerSet>
+      </xtce:TelemetryMetaData>
+    </xtce:SpaceSystem>"#;
+
+    #[test]
+    fn evaluates_valid_range_and_static_alarm_levels() {
+        let db = XtceDb::from_xml(ALARM_XML).expect("loads xml");
+        let decoder = Decoder::new(&db).expect("decoder");
+
+        // 28000 mV -> 28.0 V (Normal, valid)
+        let bytes_ok = 28_000_u16.to_be_bytes();
+        let pkt_ok = decoder.decode(&bytes_ok).expect("decodes");
+        let v_ok = pkt_ok.get_by_name("VBUS").expect("VBUS");
+        assert!(v_ok.is_within_valid_range(&db));
+        assert_eq!(v_ok.alarm_level(&db), AlarmLevel::Normal);
+
+        // 25000 mV -> 25.0 V (Watch: outside [26.0, 29.5], inside Warning [24.5, 30.5])
+        let bytes_watch = 25_000_u16.to_be_bytes();
+        let pkt_watch = decoder.decode(&bytes_watch).expect("decodes");
+        let v_watch = pkt_watch.get_by_name("VBUS").expect("VBUS");
+        assert!(v_watch.is_within_valid_range(&db));
+        assert_eq!(v_watch.alarm_level(&db), AlarmLevel::Watch);
+
+        // 23000 mV -> 23.0 V (Warning: outside [24.5, 30.5], inside Critical [22.0, 32.0])
+        let bytes_warn = 23_000_u16.to_be_bytes();
+        let pkt_warn = decoder.decode(&bytes_warn).expect("decodes");
+        assert_eq!(
+            pkt_warn.get_by_name("VBUS").expect("VBUS").alarm_level(&db),
+            AlarmLevel::Warning
+        );
+
+        // 21000 mV -> 21.0 V (Critical: outside [22.0, 32.0], inside Severe [20.0, 33.0])
+        let bytes_crit = 21_000_u16.to_be_bytes();
+        let pkt_crit = decoder.decode(&bytes_crit).expect("decodes");
+        assert_eq!(
+            pkt_crit.get_by_name("VBUS").expect("VBUS").alarm_level(&db),
+            AlarmLevel::Critical
+        );
+
+        // 15000 mV -> 15.0 V (Severe + out of valid range [18.0, 34.0])
+        let bytes_sev = 15_000_u16.to_be_bytes();
+        let pkt_sev = decoder.decode(&bytes_sev).expect("decodes");
+        let v_sev = pkt_sev.get_by_name("VBUS").expect("VBUS");
+        assert!(!v_sev.is_within_valid_range(&db));
+        assert_eq!(v_sev.alarm_level(&db), AlarmLevel::Severe);
     }
 }

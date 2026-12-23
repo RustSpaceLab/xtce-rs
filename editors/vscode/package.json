@@ -1,0 +1,72 @@
+{
+  "name": "xtce-lsp",
+  "displayName": "XTCE 1.2 Mission Database (xtce-rs)",
+  "description": "OMG XTCE 1.2 XML Language Server integration powered by xtce-rs (real-time diagnostics, hover, go-to-definition, document symbols, and attribute completion).",
+  "version": "0.2.2",
+  "publisher": "RustSpaceLab",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/RustSpaceLab/xtce-rs"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Other"
+  ],
+  "keywords": [
+    "xtce",
+    "ccsds",
+    "ecss",
+    "pus",
+    "spacecraft",
+    "telemetry",
+    "xml",
+    "lsp"
+  ],
+  "activationEvents": [
+    "onLanguage:xtce-xml",
+    "onLanguage:xml",
+    "workspaceContains:**/*.xtce.xml"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "xtce-xml",
+        "aliases": [
+          "XTCE XML",
+          "xtce"
+        ],
+        "extensions": [
+          ".xtce",
+          ".xtce.xml"
+        ],
+        "firstLine": "<SpaceSystem\\b|http://www\\.omg\\.org/spec/XTCE|http://www\\.omg\\.org/space/xtce"
+      }
+    ],
+    "configuration": {
+      "title": "XTCE Language Server",
+      "properties": {
+        "xtceLsp.executablePath": {
+          "type": "string",
+          "default": "xtce",
+          "description": "Path to the xtce CLI binary used to launch `xtce lsp`."
+        },
+        "xtceLsp.trace.server": {
+          "type": "string",
+          "enum": [
+            "off",
+            "messages",
+            "verbose"
+          ],
+          "default": "off",
+          "description": "Traces JSON-RPC communication between VS Code and the xtce-lsp language server."
+        }
+      }
+    }
+  }
+}

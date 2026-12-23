@@ -157,6 +157,35 @@ fn check_parameter(db: &XtceDb, param: &xtce_model::Parameter, diagnostics: &mut
             "parameter type has no data encoding",
         );
     }
+
+    if let Some(valid_range) = ty.valid_range.as_ref() {
+        for range in &valid_range.ranges {
+            if range.is_inverted() {
+                push_diag(
+                    diagnostics,
+                    Level::Warning,
+                    name,
+                    "inverted <ValidRange> bounds (min exceeds max)",
+                );
+            }
+        }
+    }
+
+    if let Some(alarms) = ty.default_alarm.as_ref() {
+        for (level, range) in alarms.iter() {
+            if range.is_inverted() {
+                push_inverted_alarm_warning(diagnostics, name, level.label());
+            }
+        }
+    }
+}
+
+fn push_inverted_alarm_warning(diagnostics: &mut Vec<Diagnostic>, name: &str, level_label: &str) {
+    diagnostics.push(Diagnostic {
+        level: Level::Warning,
+        subject: name.to_owned(),
+        message: format!("inverted <DefaultAlarm> {level_label} range (min exceeds max)"),
+    });
 }
 
 fn push_diag(diagnostics: &mut Vec<Diagnostic>, level: Level, subject: &str, message: &str) {
@@ -295,5 +324,53 @@ mod tests {
         let json_str = String::from_utf8(json).expect("utf8");
         assert!(json_str.contains("\"static_codegen_ready\": true"));
         assert!(json_str.contains("\"TM_3_25_ObcHousekeeping\""));
+    }
+
+    #[test]
+    fn inverted_valid_range_and_alarm_ranges_emit_warnings() {
+        let xml = r#"<xtce:SpaceSystem xmlns:xtce="http://www.omg.org/spec/XTCE/20180204" name="Sat">
+          <xtce:TelemetryMetaData>
+            <xtce:ParameterTypeSet>
+              <xtce:IntegerParameterType name="BadRangeU16">
+                <xtce:IntegerDataEncoding sizeInBits="16" encoding="unsigned"/>
+                <xtce:ValidRangeSet>
+                  <xtce:ValidRange minInclusive="100" maxInclusive="50"/>
+                </xtce:ValidRangeSet>
+                <xtce:DefaultAlarm>
+                  <xtce:StaticAlarmRanges>
+                    <xtce:CriticalRange minInclusive="80" maxInclusive="20"/>
+                  </xtce:StaticAlarmRanges>
+                </xtce:DefaultAlarm>
+              </xtce:IntegerParameterType>
+            </xtce:ParameterTypeSet>
+            <xtce:ParameterSet>
+              <xtce:Parameter name="TEMP" parameterTypeRef="BadRangeU16"/>
+            </xtce:ParameterSet>
+            <xtce:ContainerSet>
+              <xtce:SequenceContainer name="Pkt">
+                <xtce:EntryList>
+                  <xtce:ParameterRefEntry parameterRef="TEMP"/>
+                </xtce:EntryList>
+              </xtce:SequenceContainer>
+            </xtce:ContainerSet>
+          </xtce:TelemetryMetaData>
+        </xtce:SpaceSystem>"#;
+
+        let db = XtceDb::from_xml(xml).expect("loads xml");
+        let report = validate_db(&db, None);
+        assert_eq!(report.error_count(), 0);
+        assert_eq!(report.warning_count(), 2);
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("inverted <ValidRange>"))
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("inverted <DefaultAlarm> CRITICAL"))
+        );
     }
 }
