@@ -1,10 +1,11 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "xtask"]
-# The Python bindings are their own workspace. Including them here would make
-# `cargo build --workspace` require libpython, and the CI jobs that prove this project builds
-# with nothing but a Rust toolchain would stop proving it. `maturin` builds that crate.
-exclude = ["crates/xtce-py"]
+# The Python bindings and fuzz targets are their own workspaces. Including them here would make
+# `cargo build --workspace` require libpython or libFuzzer/nightly, and the CI jobs that prove
+# this project builds with nothing but a Rust toolchain would stop proving it. `maturin` builds
+# `crates/xtce-py`, and `cargo fuzz` builds `fuzz`.
+exclude = ["crates/xtce-py", "fuzz"]
 
 [workspace.package]
 version = "0.4.0"
