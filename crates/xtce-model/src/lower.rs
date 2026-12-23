@@ -16,7 +16,7 @@
 use crate::commands::MetaCommand;
 use crate::containers::{
     BooleanExpr, CompareOp, Comparison, ComparisonValue, Condition, Container, Entry, EntryKind,
-    Location, LocationReference, MatchCriteria, Operand, SpaceSystem,
+    Location, LocationReference, MatchCriteria, Operand, RepeatCount, SpaceSystem,
 };
 use crate::db::{Unsupported, XtceDb};
 use crate::error::{RefKind, XtceError};
@@ -25,9 +25,9 @@ use crate::intern::{FxHashMap, Interner, NameId};
 use crate::types::{
     AggregateMember, AlarmRanges, ArrayDimension, BinaryEncoding, ByteOrder, Calibrator, Charset,
     ContextCalibrator, DataEncoding, DiscreteLookup, Enumeration, EnumerationList, FloatCoding,
-    FloatEncoding, IntegerCoding, IntegerEncoding, LinearAdjustment, NumericRange, Parameter,
-    ParameterType, PolynomialTerm, SizeSpec, Spline, SplinePoint, StringDelimiter, StringEncoding,
-    TypeKind, ValidRangeSet,
+    FloatEncoding, IntegerCoding, IntegerEncoding, LinearAdjustment, MathOp, MathOperationElement,
+    NumericRange, Parameter, ParameterType, PolynomialTerm, SizeSpec, Spline, SplinePoint,
+    StringDelimiter, StringEncoding, TypeKind, ValidRangeSet,
 };
 use crate::xml::{AttrKey, Dom, Element, Tag};
 
@@ -92,6 +92,8 @@ pub(crate) struct Lowering<'d> {
     command_arguments: Vec<FxHashMap<NameId, ParamId>>,
     /// Bytes behind every `<FixedValueEntry>`, in one arena.
     fixed_values: Vec<u8>,
+    /// Criteria behind every `<IncludeCondition>`, in one arena.
+    include_conditions: Vec<MatchCriteria>,
 
     type_by_qualified: FxHashMap<NameId, TypeId>,
     type_by_leaf: FxHashMap<NameId, TypeId>,
@@ -132,6 +134,7 @@ impl<'d> Lowering<'d> {
             pending_commands: Vec::new(),
             command_arguments: Vec::new(),
             fixed_values: Vec::new(),
+            include_conditions: Vec::new(),
             type_by_qualified: FxHashMap::default(),
             type_by_leaf: FxHashMap::default(),
             argument_type_by_qualified: FxHashMap::default(),
@@ -189,6 +192,7 @@ impl<'d> Lowering<'d> {
             root_containers,
             meta_commands,
             fixed_values: self.fixed_values,
+            include_conditions: self.include_conditions,
             type_by_qualified: self.type_by_qualified,
             type_by_leaf: self.type_by_leaf,
             param_by_qualified: self.param_by_qualified,
@@ -1153,7 +1157,10 @@ impl<'d> Lowering<'d> {
                             .is_some_and(|text| text.eq_ignore_ascii_case("true")),
                     }));
                 }
-                Tag::MathOperationCalibrator | Tag::CustomAlgorithm => {
+                Tag::MathOperationCalibrator => {
+                    return Some(self.lower_math_operation_calibrator(child));
+                }
+                Tag::CustomAlgorithm => {
                     let name = child.name().to_owned();
                     self.note_unsupported(&name, &child.path(), "calibrator kind out of scope");
                     return Some(Calibrator::Unsupported {
@@ -1351,13 +1358,13 @@ impl<'d> Lowering<'d> {
         // Parsed before the match rather than after it, because the composite arm returns
         // early: an array entry carrying either of these used to drop it on the way past.
         let location = entry_location(element);
-        let repeat = entry_repeat(element);
+        let repeat = self.lower_entry_repeat(element, space_system);
+        let include_condition = self.lower_entry_include_condition(element, space_system);
 
-        // What this reader cannot act on, reported rather than passed over. An entry whose
-        // bits are claimed when they should not be does not go missing — it shifts every
-        // entry behind it, and the values that come out are wrong rather than absent.
+        // What this reader still cannot act on (e.g. a DiscreteLookupList repeat count),
+        // reported rather than passed over.
         if let Some(reason) = entry_out_of_scope(element, repeat) {
-            self.push_unsupported_entry(element, reason, location, repeat, out);
+            self.push_unsupported_entry(element, reason, location, repeat, include_condition, out);
             return Ok(());
         }
 
@@ -1403,14 +1410,15 @@ impl<'d> Lowering<'d> {
                 // here means the interpreter, the code generator and the flight encoder all
                 // see ordinary fields and none of them has to know arrays exist.
                 if let Some(expanded) = self.expand_composite(element, id, types, parameters)? {
-                    if location.is_some() || repeat.is_some() {
+                    if location.is_some() || repeat.is_some() || include_condition.is_some() {
                         self.push_unsupported_entry(
                             element,
-                            "a LocationInContainerInBits or a RepeatEntry on an entry that \
-                             names an array or an aggregate; the entry becomes one field per \
-                             leaf here, and neither is carried onto the leaves",
+                            "a LocationInContainerInBits, RepeatEntry, or IncludeCondition on an \
+                             entry that names an array or an aggregate; the entry becomes one \
+                             field per leaf here, and none of those is carried onto the leaves",
                             location,
                             repeat,
+                            include_condition,
                             out,
                         );
                         return Ok(());
@@ -1451,6 +1459,7 @@ impl<'d> Lowering<'d> {
             kind,
             location,
             repeat,
+            include_condition,
         });
         Ok(())
     }
@@ -1541,6 +1550,7 @@ impl<'d> Lowering<'d> {
                 kind: EntryKind::Parameter(ParamId::new(id)),
                 location: None,
                 repeat: None,
+                include_condition: None,
             });
         }
         Ok(Some(out))
@@ -2027,7 +2037,8 @@ impl<'d> Lowering<'d> {
         element: Element<'d>,
         reason: &'static str,
         location: Option<Location>,
-        repeat: Option<u32>,
+        repeat: Option<RepeatCount>,
+        include_condition: Option<Span>,
         out: &mut Vec<Entry>,
     ) {
         let name = element.name().to_owned();
@@ -2038,7 +2049,110 @@ impl<'d> Lowering<'d> {
             },
             location,
             repeat,
+            include_condition,
         });
+    }
+
+    fn lower_math_operation_calibrator(&mut self, element: Element<'d>) -> Calibrator {
+        let mut ops = Vec::new();
+        for child in element.children() {
+            match child.tag() {
+                Tag::ValueOperand => {
+                    let Some(val) = child.text().and_then(parse_f64) else {
+                        let name = element.name().to_owned();
+                        self.note_unsupported(
+                            &name,
+                            &child.path(),
+                            "invalid numeric literal in MathOperationCalibrator ValueOperand",
+                        );
+                        return Calibrator::Unsupported {
+                            element: self.interner.intern(&name),
+                        };
+                    };
+                    ops.push(MathOperationElement::Value(val));
+                }
+                Tag::ThisParameterOperand => {
+                    ops.push(MathOperationElement::ThisParameter);
+                }
+                Tag::Operator => {
+                    let Some(op) = child.text().and_then(MathOp::parse) else {
+                        let name = element.name().to_owned();
+                        self.note_unsupported(
+                            &name,
+                            &child.path(),
+                            "unrecognised operator in MathOperationCalibrator",
+                        );
+                        return Calibrator::Unsupported {
+                            element: self.interner.intern(&name),
+                        };
+                    };
+                    ops.push(MathOperationElement::Operator(op));
+                }
+                _ => {
+                    let name = element.name().to_owned();
+                    self.note_unsupported(
+                        &name,
+                        &child.path(),
+                        "unsupported child element inside MathOperationCalibrator",
+                    );
+                    return Calibrator::Unsupported {
+                        element: self.interner.intern(&name),
+                    };
+                }
+            }
+        }
+        if ops.is_empty() {
+            let name = element.name().to_owned();
+            self.note_unsupported(&name, &element.path(), "empty MathOperationCalibrator");
+            return Calibrator::Unsupported {
+                element: self.interner.intern(&name),
+            };
+        }
+        Calibrator::MathOperation(ops)
+    }
+
+    fn lower_entry_include_condition(
+        &mut self,
+        element: Element<'d>,
+        space_system: SpaceSystemId,
+    ) -> Option<Span> {
+        let cond = element.child(Tag::IncludeCondition)?;
+        let criteria = self.lower_criteria_children(cond, space_system);
+        if criteria.is_empty() {
+            return None;
+        }
+        let start = u32::try_from(self.include_conditions.len()).unwrap_or(u32::MAX);
+        let len = u32::try_from(criteria.len()).unwrap_or(u32::MAX);
+        self.include_conditions.extend(criteria);
+        Some(Span::new(start, len))
+    }
+
+    fn lower_entry_repeat(
+        &mut self,
+        element: Element<'d>,
+        space_system: SpaceSystemId,
+    ) -> Option<RepeatCount> {
+        let count = element.child(Tag::RepeatEntry)?.child(Tag::Count)?;
+        if let Some(fixed) = count
+            .child(Tag::FixedValue)
+            .and_then(Element::text)
+            .and_then(|text| text.trim().parse::<u32>().ok())
+        {
+            return Some(RepeatCount::Fixed(fixed));
+        }
+        if let Some(dynamic) = count.child(Tag::DynamicValue) {
+            let param_ref = dynamic.child(Tag::ParameterInstanceRef)?;
+            let ref_name = param_ref.attr(AttrKey::ParameterRef)?;
+            let parameter = self.resolve_parameter_opt(ref_name, space_system)?;
+            let use_calibrated = use_calibrated(param_ref);
+            let adjustment = dynamic.child(Tag::LinearAdjustment).map(linear_adjustment);
+            return Some(RepeatCount::Dynamic {
+                parameter,
+                use_calibrated,
+                adjustment,
+            });
+        }
+        None
     }
 
     fn note_unsupported(&mut self, element: &str, path: &str, reason: &'static str) {
@@ -2067,37 +2181,12 @@ fn entry_location(element: Element<'_>) -> Option<Location> {
         })
 }
 
-/// The repetition count an entry carries, when it is a plain `<FixedValue>`.
-///
-/// `None` covers both "no `<RepeatEntry>`" and "a `<RepeatEntry>` whose count comes from the
-/// packet". [`entry_out_of_scope`] is what tells those two apart, because they are not the
-/// same thing and decoding once is only right for the first.
-fn entry_repeat(element: Element<'_>) -> Option<u32> {
-    element
-        .child(Tag::RepeatEntry)
-        .and_then(|repeat| repeat.child(Tag::Count))
-        .and_then(|count| count.child(Tag::FixedValue))
-        .and_then(Element::text)
-        .and_then(|text| text.trim().parse::<u32>().ok())
-}
-
 /// Why an entry cannot be read as written, if it cannot.
-///
-/// Both of these used to be dropped without a word, and dropping them is worse than it sounds:
-/// the entry keeps its place in the container, so its bits are still claimed and every entry
-/// behind it is still read at the offset that assumes them. The values that come out are wrong
-/// rather than missing, and nothing says so.
-fn entry_out_of_scope(element: Element<'_>, repeat: Option<u32>) -> Option<&'static str> {
-    if element.child(Tag::IncludeCondition).is_some() {
-        return Some(
-            "an IncludeCondition, which decides at decode time whether the entry is present \
-             at all; reading it unconditionally claims bits the packet may not have given it",
-        );
-    }
+fn entry_out_of_scope(element: Element<'_>, repeat: Option<RepeatCount>) -> Option<&'static str> {
     if element.child(Tag::RepeatEntry).is_some() && repeat.is_none() {
         return Some(
-            "a RepeatEntry whose Count is not a FixedValue; the count is in the packet and \
-             this reader does not read it, so the entry would decode exactly once",
+            "a RepeatEntry whose Count is neither a FixedValue nor a resolvable DynamicValue; \
+             the count cannot be determined so the entry would decode incorrectly",
         );
     }
     None

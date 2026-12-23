@@ -56,7 +56,7 @@ pub mod xml;
 pub use commands::MetaCommand;
 pub use containers::{
     BooleanExpr, CompareOp, Comparison, ComparisonValue, Condition, Container, Entry, EntryKind,
-    Location, LocationReference, MatchCriteria, Operand, SpaceSystem,
+    Location, LocationReference, MatchCriteria, Operand, RepeatCount, SpaceSystem,
 };
 pub use db::{Stats, Unsupported, XtceDb};
 pub use error::{RefKind, XtceError};
@@ -66,6 +66,6 @@ pub use types::{
     AggregateMember, AlarmLevel, AlarmRanges, ArrayDimension, BinaryEncoding, ByteOrder,
     Calibrator, Charset, ContextCalibrator, DataEncoding, DiscreteLookup, Enumeration,
     EnumerationList, FloatCoding, FloatEncoding, IntegerCoding, IntegerEncoding, LinearAdjustment,
-    NumericRange, Parameter, ParameterType, PolynomialTerm, SizeSpec, Spline, SplinePoint,
-    StringDelimiter, StringEncoding, TypeKind, ValidRangeSet,
+    MathOp, MathOperationElement, NumericRange, Parameter, ParameterType, PolynomialTerm, SizeSpec,
+    Spline, SplinePoint, StringDelimiter, StringEncoding, TypeKind, ValidRangeSet,
 };

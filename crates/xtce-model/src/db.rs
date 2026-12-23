@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::commands::MetaCommand;
-use crate::containers::{Container, Entry, SpaceSystem};
+use crate::containers::{Container, Entry, MatchCriteria, SpaceSystem};
 use crate::error::XtceError;
 use crate::ids::{ContainerId, MetaCommandId, ParamId, SpaceSystemId, Span, TypeId};
 use crate::intern::{FxHashMap, Interner, NameId};
@@ -43,6 +43,8 @@ pub struct XtceDb {
     meta_commands: Vec<MetaCommand>,
     /// Bytes behind every `EntryKind::FixedValue`, in one arena.
     fixed_values: Vec<u8>,
+    /// Criteria behind every `Entry::include_condition`, in one arena.
+    include_conditions: Vec<MatchCriteria>,
 
     type_by_qualified: FxHashMap<NameId, TypeId>,
     type_by_leaf: FxHashMap<NameId, TypeId>,
@@ -69,6 +71,7 @@ pub(crate) struct Parts {
     pub root_containers: Vec<ContainerId>,
     pub meta_commands: Vec<MetaCommand>,
     pub fixed_values: Vec<u8>,
+    pub include_conditions: Vec<MatchCriteria>,
     pub type_by_qualified: FxHashMap<NameId, TypeId>,
     pub type_by_leaf: FxHashMap<NameId, TypeId>,
     pub param_by_qualified: FxHashMap<NameId, ParamId>,
@@ -92,6 +95,7 @@ impl XtceDb {
             root_containers: parts.root_containers,
             meta_commands: parts.meta_commands,
             fixed_values: parts.fixed_values,
+            include_conditions: parts.include_conditions,
             type_by_qualified: parts.type_by_qualified,
             type_by_leaf: parts.type_by_leaf,
             param_by_qualified: parts.param_by_qualified,
@@ -219,6 +223,14 @@ impl XtceDb {
     #[must_use]
     pub fn fixed_value(&self, span: Span) -> &[u8] {
         span.slice(&self.fixed_values)
+    }
+
+    /// The `<IncludeCondition>` criteria guarding `entry`, if any.
+    #[must_use]
+    pub fn entry_include_conditions(&self, entry: &Entry) -> &[MatchCriteria] {
+        entry
+            .include_condition
+            .map_or(&[], |span| span.slice(&self.include_conditions))
     }
 
     /// Finds a telecommand by its name or by its qualified name.

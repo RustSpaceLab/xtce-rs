@@ -1,6 +1,6 @@
 //! Calibrators: raw encoded value to engineering value.
 
-use xtce_model::{Calibrator, PolynomialTerm, Spline};
+use xtce_model::{Calibrator, MathOp, MathOperationElement, PolynomialTerm, Spline};
 
 /// Why a calibrator could not produce a value.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -11,6 +11,8 @@ pub enum CalibrationError {
     EmptySpline,
     /// The spline order is above 1.
     UnsupportedOrder(u8),
+    /// An RPN `<MathOperationCalibrator>` failed during evaluation.
+    MathOperation(&'static str),
 }
 
 impl std::fmt::Display for CalibrationError {
@@ -23,6 +25,7 @@ impl std::fmt::Display for CalibrationError {
             Self::UnsupportedOrder(order) => {
                 write!(f, "spline order {order} is not supported (only 0 and 1)")
             }
+            Self::MathOperation(reason) => write!(f, "math operation calibrator failed: {reason}"),
         }
     }
 }
@@ -59,10 +62,155 @@ pub fn apply(calibrator: &Calibrator, input: CalibrationInput) -> Result<f64, Ca
     match calibrator {
         Calibrator::Polynomial(terms) => Ok(polynomial(terms, input)),
         Calibrator::Spline(spline) => interpolate(spline, input.as_f64()),
+        Calibrator::MathOperation(ops) => math_operation(ops, input.as_f64()),
         // Reaching an unsupported calibrator is a caller error; it is filtered out before
         // this point so that the failure carries the parameter's name.
         Calibrator::Unsupported { .. } => Ok(input.as_f64()),
     }
+}
+
+/// Evaluates an XTCE 1.2 `<MathOperationCalibrator>` Reverse Polish Notation (RPN) expression
+/// using a fixed-capacity stack buffer (zero heap allocations).
+///
+/// # Errors
+///
+/// Returns [`CalibrationError::MathOperation`] if the RPN stack overflows (>64 items),
+/// underflows on an operator, divides by zero, or ends with an empty stack.
+pub fn math_operation(
+    ops: &[MathOperationElement],
+    this_param: f64,
+) -> Result<f64, CalibrationError> {
+    const MAX_STACK: usize = 64;
+    let mut stack = [0.0f64; MAX_STACK];
+    let mut sp = 0usize;
+
+    for &elem in ops {
+        match elem {
+            MathOperationElement::Value(v) => {
+                if sp >= MAX_STACK {
+                    return Err(CalibrationError::MathOperation("RPN stack overflow"));
+                }
+                stack[sp] = v;
+                sp += 1;
+            }
+            MathOperationElement::ThisParameter => {
+                if sp >= MAX_STACK {
+                    return Err(CalibrationError::MathOperation("RPN stack overflow"));
+                }
+                stack[sp] = this_param;
+                sp += 1;
+            }
+            MathOperationElement::Operator(op) => {
+                apply_rpn_op(op, &mut stack, &mut sp)?;
+            }
+        }
+    }
+
+    if sp == 0 {
+        return Err(CalibrationError::MathOperation(
+            "RPN expression produced no result",
+        ));
+    }
+    Ok(stack[sp - 1])
+}
+
+fn apply_rpn_op(op: MathOp, stack: &mut [f64; 64], sp: &mut usize) -> Result<(), CalibrationError> {
+    match op {
+        MathOp::Add => apply_binary(stack, sp, |a, b| Ok(a + b)),
+        MathOp::Sub => apply_binary(stack, sp, |a, b| Ok(a - b)),
+        MathOp::Mul => apply_binary(stack, sp, |a, b| Ok(a * b)),
+        MathOp::Div => apply_binary(stack, sp, |a, b| {
+            if b == 0.0 {
+                Err(CalibrationError::MathOperation("division by zero"))
+            } else {
+                Ok(a / b)
+            }
+        }),
+        MathOp::Mod => apply_binary(stack, sp, |a, b| {
+            if b == 0.0 {
+                Err(CalibrationError::MathOperation("modulo by zero"))
+            } else {
+                Ok(a % b)
+            }
+        }),
+        MathOp::Pow => apply_binary(stack, sp, |a, b| Ok(a.powf(b))),
+        MathOp::Min => apply_binary(stack, sp, |a, b| Ok(a.min(b))),
+        MathOp::Max => apply_binary(stack, sp, |a, b| Ok(a.max(b))),
+        MathOp::Ln => apply_unary(stack, *sp, f64::ln),
+        MathOp::Log10 => apply_unary(stack, *sp, f64::log10),
+        MathOp::Exp => apply_unary(stack, *sp, f64::exp),
+        MathOp::Sqrt => apply_unary(stack, *sp, f64::sqrt),
+        MathOp::Abs => apply_unary(stack, *sp, f64::abs),
+        MathOp::Sin => apply_unary(stack, *sp, f64::sin),
+        MathOp::Cos => apply_unary(stack, *sp, f64::cos),
+        MathOp::Tan => apply_unary(stack, *sp, f64::tan),
+        MathOp::Asin => apply_unary(stack, *sp, f64::asin),
+        MathOp::Acos => apply_unary(stack, *sp, f64::acos),
+        MathOp::Atan => apply_unary(stack, *sp, f64::atan),
+        MathOp::Neg => apply_unary(stack, *sp, |x| -x),
+        MathOp::Swap => {
+            if *sp < 2 {
+                return Err(CalibrationError::MathOperation(
+                    "RPN stack underflow on swap",
+                ));
+            }
+            stack.swap(*sp - 1, *sp - 2);
+            Ok(())
+        }
+        MathOp::Dup => {
+            if *sp < 1 {
+                return Err(CalibrationError::MathOperation(
+                    "RPN stack underflow on dup",
+                ));
+            }
+            if *sp >= stack.len() {
+                return Err(CalibrationError::MathOperation("RPN stack overflow on dup"));
+            }
+            stack[*sp] = stack[*sp - 1];
+            *sp += 1;
+            Ok(())
+        }
+        MathOp::Pop => {
+            if *sp < 1 {
+                return Err(CalibrationError::MathOperation(
+                    "RPN stack underflow on pop",
+                ));
+            }
+            *sp -= 1;
+            Ok(())
+        }
+    }
+}
+
+fn apply_binary(
+    stack: &mut [f64; 64],
+    sp: &mut usize,
+    f: impl FnOnce(f64, f64) -> Result<f64, CalibrationError>,
+) -> Result<(), CalibrationError> {
+    if *sp < 2 {
+        return Err(CalibrationError::MathOperation(
+            "RPN stack underflow on binary operator",
+        ));
+    }
+    let lhs = stack[*sp - 2];
+    let rhs = stack[*sp - 1];
+    stack[*sp - 2] = f(lhs, rhs)?;
+    *sp -= 1;
+    Ok(())
+}
+
+fn apply_unary(
+    stack: &mut [f64; 64],
+    sp: usize,
+    f: impl FnOnce(f64) -> f64,
+) -> Result<(), CalibrationError> {
+    if sp < 1 {
+        return Err(CalibrationError::MathOperation(
+            "RPN stack underflow on unary operator",
+        ));
+    }
+    stack[sp - 1] = f(stack[sp - 1]);
+    Ok(())
 }
 
 /// Evaluates a polynomial calibrator.

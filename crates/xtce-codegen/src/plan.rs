@@ -636,6 +636,13 @@ impl<'db> Builder<'db> {
         let container_name = self.container_name(id)?.to_owned();
 
         for entry in self.db.container_entries(id) {
+            if entry.include_condition.is_some() {
+                return Err(CodegenError::Unsupported {
+                    element: "IncludeCondition".to_owned(),
+                    container: container_name.clone(),
+                    reason: "conditional entry inclusion depends on packet content; the interpreter handles it",
+                });
+            }
             if entry.location.is_some() {
                 return Err(CodegenError::Unsupported {
                     element: "LocationInContainerInBits".to_owned(),
@@ -643,7 +650,17 @@ impl<'db> Builder<'db> {
                     reason: "explicit placement is not compiled; the interpreter handles it",
                 });
             }
-            let repeat = entry.repeat.unwrap_or(1);
+            let repeat = match entry.repeat {
+                None => 1,
+                Some(xtce_model::RepeatCount::Fixed(n)) => n,
+                Some(xtce_model::RepeatCount::Dynamic { .. }) => {
+                    return Err(CodegenError::Unsupported {
+                        element: "RepeatEntry".to_owned(),
+                        container: container_name.clone(),
+                        reason: "dynamic repeat count depends on packet content; the interpreter handles it",
+                    });
+                }
+            };
 
             match entry.kind {
                 EntryKind::Container(child) => {
@@ -887,6 +904,10 @@ impl<'db> Builder<'db> {
                 }
                 Ok(Some(Calibration::Spline(spline.clone())))
             }
+            Calibrator::MathOperation(_) => Err(refuse(
+                "MathOperationCalibrator",
+                "RPN math calibrators are evaluated by the interpreter",
+            )),
             Calibrator::Unsupported { .. } => Err(refuse(
                 "Calibrator",
                 "calibrator kind is outside the subset",
@@ -946,6 +967,12 @@ impl<'db> Builder<'db> {
                         ));
                     }
                     Calibration::Spline(spline.clone())
+                }
+                Calibrator::MathOperation(_) => {
+                    return Err(refuse(
+                        "MathOperationCalibrator",
+                        "RPN math calibrators are evaluated by the interpreter",
+                    ));
                 }
                 Calibrator::Unsupported { .. } => {
                     return Err(refuse(

@@ -89,8 +89,8 @@ case for commands.
 | `LocationInContainerInBits` | Decodable | `previousEntry` and `containerStart`; reported as unsupported when the entry it sits on names an array or an aggregate, because that entry becomes one field per leaf and the offset is not carried onto them |
 | `LocationInContainerInBits` with `containerEnd` / `nextEntry` | Represented | needs a container size that is only known once decoding finishes; reported at decode time |
 | `RepeatEntry` with a fixed `Count` | Decodable | reported as unsupported on an entry that names an array or an aggregate, for the same reason as the row above |
-| `RepeatEntry` with `DynamicValue` | Represented | `EntryKind::Unsupported`, reported at load. The count is in the packet and this reader does not read it, so decoding the entry once would be a container one field long where the packet has *n* |
-| `IncludeCondition` | Represented | `EntryKind::Unsupported`, reported at load. Whether the entry is there at all is decided at decode time; reading it unconditionally would claim bits the packet may not have given it and shift every entry behind it |
+| `RepeatEntry` with `DynamicValue` | Decodable | reads count from a previously decoded parameter (with optional `LinearAdjustment`, bounded to 65 536 iterations); refused by static codegen |
+| `IncludeCondition` | Decodable | evaluates `<Comparison>`, `<ComparisonList>`, or `<BooleanExpression>` at decode time; entry is skipped without advancing the bit cursor when false; refused by static codegen |
 | `IndirectParameterRefEntry` | Represented | `EntryKind::Unsupported` |
 | `ArrayParameterRefEntry` | Decodable | expanded into one entry per leaf, the same as `ArrayParameterType` — see the code-generation table below, which says so too |
 | `CustomAlgorithm` in `RestrictionCriteria` | Represented | `MatchCriteria::Unsupported`; never silently matches |
@@ -102,7 +102,7 @@ case for commands.
 | `PolynomialCalibrator` | Decodable | terms accumulated in document order, to match the reference bit for bit |
 | `SplineCalibrator` | Decodable | orders 0 and 1, with and without extrapolation |
 | `ContextCalibrator` | Decodable | criteria evaluated in document order, first match wins |
-| `MathOperationCalibrator` | Represented | `Calibrator::Unsupported` |
+| `MathOperationCalibrator` | Decodable | zero-allocation RPN stack evaluator (`+`, `-`, `*`, `/`, `%`, `^`, `ln`, `log`, `exp`, `sqrt`, `abs`, trig, `min`, `max`, `swap`, `dup`, `pop`, `+/-`); refused by static codegen |
 
 ## Deliberate divergences from the reference implementation
 

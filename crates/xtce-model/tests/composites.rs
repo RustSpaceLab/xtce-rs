@@ -377,13 +377,9 @@ fn the_ceiling_counts_leaves_across_the_whole_nesting() {
     );
 }
 
-/// An entry that is only sometimes there cannot be read as if it always is.
-///
-/// Dropping the `<IncludeCondition>` is worse than it sounds: the entry keeps its place, so
-/// its bits are claimed anyway and every entry behind it is read at an offset that assumes
-/// them. Wrong values rather than missing ones, and in silence.
+/// An entry with `<IncludeCondition>` is modelled with its condition span rather than dropped.
 #[test]
-fn an_entry_with_an_include_condition_is_reported_rather_than_read_unconditionally() {
+fn an_entry_with_an_include_condition_is_modelled_in_ir() {
     let xml = definition(
         "",
         r#"<Parameter name="FLAG" parameterTypeRef="U8"/><Parameter name="MAYBE" parameterTypeRef="U8"/>"#,
@@ -396,17 +392,19 @@ fn an_entry_with_an_include_condition_is_reported_rather_than_read_unconditional
     );
     let db = XtceDb::from_xml(&xml).expect("the definition loads");
     assert!(
-        db.unsupported()
-            .iter()
-            .any(|item| item.reason.contains("IncludeCondition")),
-        "an IncludeCondition has to be reported: {:?}",
+        db.unsupported().is_empty(),
+        "IncludeCondition should be modelled: {:?}",
         db.unsupported()
     );
+    let entries = db.container_entries(xtce_model::ContainerId::new(0));
+    assert_eq!(entries.len(), 2);
+    assert!(entries[0].include_condition.is_none());
+    assert_eq!(db.entry_include_conditions(&entries[1]).len(), 1);
 }
 
-/// A count that lives in the packet is not the same as no count at all.
+/// A dynamic repeat count is modelled as `RepeatCount::Dynamic` rather than dropped or rejected.
 #[test]
-fn a_repeat_entry_whose_count_is_dynamic_is_reported_rather_than_decoded_once() {
+fn a_repeat_entry_whose_count_is_dynamic_is_modelled_in_ir() {
     let xml = definition(
         "",
         r#"<Parameter name="N" parameterTypeRef="U8"/><Parameter name="X" parameterTypeRef="U8"/>"#,
@@ -419,12 +417,16 @@ fn a_repeat_entry_whose_count_is_dynamic_is_reported_rather_than_decoded_once() 
     );
     let db = XtceDb::from_xml(&xml).expect("the definition loads");
     assert!(
-        db.unsupported()
-            .iter()
-            .any(|item| item.reason.contains("RepeatEntry")),
-        "a dynamic RepeatEntry has to be reported: {:?}",
+        db.unsupported().is_empty(),
+        "dynamic RepeatEntry should be modelled: {:?}",
         db.unsupported()
     );
+    let entries = db.container_entries(xtce_model::ContainerId::new(0));
+    assert_eq!(entries.len(), 2);
+    assert!(matches!(
+        entries[1].repeat,
+        Some(xtce_model::RepeatCount::Dynamic { .. })
+    ));
 }
 
 /// A fixed count still works, so the refusal above is not a blanket one.
