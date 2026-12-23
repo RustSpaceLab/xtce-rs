@@ -7,6 +7,7 @@
 //! meaningless.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 use xtce_model::{
     BooleanExpr, Calibrator, Charset, CompareOp, ComparisonValue, ContainerId, DataEncoding,
@@ -792,36 +793,30 @@ impl<'db> Builder<'db> {
         for index in 0..repeat {
             let before = fields.len();
             if repeat > 1 && before - repeat_start >= MAX_REPEAT_FIELDS {
-                return Err(CodegenError::Unsupported {
-                    element: "RepeatEntry".to_owned(),
-                    container: container_name.to_owned(),
-                    reason: "repeated entry exceeds the 4096-field ceiling",
-                });
+                return Err(unsupported_repeat(
+                    container_name,
+                    "repeated entry exceeds the 4096-field ceiling",
+                ));
             }
             self.flatten(child, fields, fixed, offset, depth + 1)?;
             if repeat > 1 {
                 if fields.len() - repeat_start > MAX_REPEAT_FIELDS {
-                    return Err(CodegenError::Unsupported {
-                        element: "RepeatEntry".to_owned(),
-                        container: container_name.to_owned(),
-                        reason: "repeated entry exceeds the 4096-field ceiling",
-                    });
+                    return Err(unsupported_repeat(
+                        container_name,
+                        "repeated entry exceeds the 4096-field ceiling",
+                    ));
                 }
                 if offset.is_none()
                     || fields[before..]
                         .iter()
                         .any(|field| field.static_span().is_none())
                 {
-                    return Err(CodegenError::Unsupported {
-                        element: "RepeatEntry".to_owned(),
-                        container: container_name.to_owned(),
-                        reason: "a repeated container entry must have a fixed width and offset",
-                    });
+                    return Err(unsupported_repeat(
+                        container_name,
+                        "a repeated container entry must have a fixed width and offset",
+                    ));
                 }
-                for field in &mut fields[before..] {
-                    field.xtce_name = format!("{}_{index}", field.xtce_name);
-                    field.ident = field_ident(&field.xtce_name);
-                }
+                suffix_repeated_fields(&mut fields[before..], index);
             }
         }
         Ok(())
@@ -839,22 +834,19 @@ impl<'db> Builder<'db> {
             let repeat_start = fields.len();
             for index in 0..repeat {
                 if fields.len() - repeat_start >= MAX_REPEAT_FIELDS {
-                    return Err(CodegenError::Unsupported {
-                        element: "RepeatEntry".to_owned(),
-                        container: container_name.to_owned(),
-                        reason: "repeated entry exceeds the 4096-field ceiling",
-                    });
+                    return Err(unsupported_repeat(
+                        container_name,
+                        "repeated entry exceeds the 4096-field ceiling",
+                    ));
                 }
                 let mut field = self.field(parameter, *offset, fields, container_name)?;
                 if matches!(field.width, Width::Dynamic { .. }) || field.bit_offset.is_none() {
-                    return Err(CodegenError::Unsupported {
-                        element: "RepeatEntry".to_owned(),
-                        container: container_name.to_owned(),
-                        reason: "a repeated parameter must have a fixed width and offset",
-                    });
+                    return Err(unsupported_repeat(
+                        container_name,
+                        "a repeated parameter must have a fixed width and offset",
+                    ));
                 }
-                field.xtce_name = format!("{}_{index}", field.xtce_name);
-                field.ident = field_ident(&field.xtce_name);
+                suffix_repeated_field(&mut field, index);
                 *offset = offset.advance(field.width);
                 fields.push(field);
             }
@@ -1732,6 +1724,25 @@ fn assign_unique_idents(fields: &mut [Field]) {
             let wanted = format!("{}_eng", field.ident.trim_end_matches('_'));
             field.eng_ident = Some(claim(&wanted, &mut used));
         }
+    }
+}
+
+fn unsupported_repeat(container_name: &str, reason: &'static str) -> CodegenError {
+    CodegenError::Unsupported {
+        element: "RepeatEntry".to_owned(),
+        container: container_name.to_owned(),
+        reason,
+    }
+}
+
+fn suffix_repeated_field(field: &mut Field, index: u32) {
+    let _ = write!(field.xtce_name, "_{index}");
+    field.ident = field_ident(&field.xtce_name);
+}
+
+fn suffix_repeated_fields(fields: &mut [Field], index: u32) {
+    for field in fields {
+        suffix_repeated_field(field, index);
     }
 }
 

@@ -27,6 +27,7 @@ validated against that same implementation packet for packet.
 | `editors/vscode` | Zero-dependency VS Code extension for XTCE 1.2 XML (`xtce lsp` diagnostics, hover, definition, symbols & completion) |
 | `action.yml` | Composite GitHub Action for XTCE 1.2 validation & Markdown semantic diff tables in `$GITHUB_STEP_SUMMARY` |
 | `xtce-py` | Python bindings (PyO3, GIL-free batch decoding, CCSDS TM Transfer Frames & XTCE alarm reporting), built by `maturin` |
+| `fuzz` | Standalone `cargo-fuzz` workspace targeting XML loading, packet decoding, TM transfer frames, PUS-C, and CLTU/BCH/CLCW parsing |
 | `xtask` | differential test harness against the Python reference |
 
 Scope is a deliberate subset of XTCE, documented in [`SUPPORTED.md`](SUPPORTED.md).
@@ -178,6 +179,17 @@ needing its own golden files.
 ```console
 $ cargo xtask diff --case ctim
 $ cargo xtask diff --case suda --max-differences 100
+```
+
+### Fuzzing
+
+`fuzz/` is its own excluded workspace so regular builds never pull in `libfuzzer-sys`. With `cargo-fuzz` and a nightly toolchain installed:
+
+```console
+$ cargo +nightly fuzz run fuzz_xtce_xml
+$ cargo +nightly fuzz run fuzz_decode_packets
+$ cargo +nightly fuzz run fuzz_tm_frames
+$ cargo +nightly fuzz run fuzz_pus_cltu
 ```
 
 ### Benchmarks
