@@ -86,7 +86,166 @@ fn main() {
     .unwrap_or_else(|error| panic!("ecss_pus: {error}"));
     std::fs::write(out_dir.join("ecss_pus.rs"), pus_source)
         .unwrap_or_else(|error| panic!("ecss_pus.rs: {error}"));
+
+    for (module, xml, root) in [
+        ("location_in_container", LOCATION_XTCE_XML, None),
+        ("repeat_entry", REPEAT_XTCE_XML, Some("RepeatBase")),
+    ] {
+        let db =
+            xtce_model::XtceDb::from_xml(xml).unwrap_or_else(|error| panic!("{module}: {error}"));
+        let source = xtce_codegen::generate(
+            &db,
+            &xtce_codegen::Options {
+                root: root.map(str::to_owned),
+                source_label: Some(format!("{module}.xml")),
+            },
+        )
+        .unwrap_or_else(|error| panic!("{module}: {error}"));
+        std::fs::write(out_dir.join(format!("{module}.rs")), source)
+            .unwrap_or_else(|error| panic!("{module}.rs: {error}"));
+    }
 }
+
+/// XTCE 1.2 definition exercising fixed `LocationInContainerInBits` (`previousEntry` and
+/// `containerStart`, including byte-aligned gaps, sub-byte gaps, inheritance, and a gap before
+/// a dynamically sized binary field).
+const LOCATION_XTCE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<SpaceSystem xmlns="http://www.omg.org/spec/XTCE/20180204" name="LocationTest">
+  <TelemetryMetaData>
+    <ParameterTypeSet>
+      <IntegerParameterType name="U5_T"><IntegerDataEncoding sizeInBits="5" encoding="unsigned"/></IntegerParameterType>
+      <IntegerParameterType name="U8_T"><IntegerDataEncoding sizeInBits="8" encoding="unsigned"/></IntegerParameterType>
+      <IntegerParameterType name="U16_T"><IntegerDataEncoding sizeInBits="16" encoding="unsigned"/></IntegerParameterType>
+      <BinaryParameterType name="BLOB_T">
+        <BinaryDataEncoding>
+          <SizeInBits>
+            <DynamicValue>
+              <ParameterInstanceRef parameterRef="LEN" useCalibratedValue="false"/>
+              <LinearAdjustment slope="8" intercept="0"/>
+            </DynamicValue>
+          </SizeInBits>
+        </BinaryDataEncoding>
+      </BinaryParameterType>
+    </ParameterTypeSet>
+    <ParameterSet>
+      <Parameter name="PKT_TYPE" parameterTypeRef="U8_T"/>
+      <Parameter name="SYNC" parameterTypeRef="U8_T"/>
+      <Parameter name="GAP_BYTE" parameterTypeRef="U8_T"/>
+      <Parameter name="SUB_BIT" parameterTypeRef="U5_T"/>
+      <Parameter name="TAIL" parameterTypeRef="U16_T"/>
+      <Parameter name="LEN" parameterTypeRef="U8_T"/>
+      <Parameter name="BLOB" parameterTypeRef="BLOB_T"/>
+      <Parameter name="AFTER" parameterTypeRef="U8_T"/>
+    </ParameterSet>
+    <ContainerSet>
+      <SequenceContainer name="LocationBase" abstract="true">
+        <EntryList>
+          <ParameterRefEntry parameterRef="PKT_TYPE"/>
+        </EntryList>
+      </SequenceContainer>
+      <SequenceContainer name="LocationFixed">
+        <BaseContainer containerRef="LocationBase">
+          <RestrictionCriteria>
+            <Comparison parameterRef="PKT_TYPE" value="1" useCalibratedValue="false"/>
+          </RestrictionCriteria>
+        </BaseContainer>
+        <EntryList>
+          <ParameterRefEntry parameterRef="SYNC"/>
+          <ParameterRefEntry parameterRef="GAP_BYTE">
+            <LocationInContainerInBits referenceLocation="previousEntry">
+              <FixedValue>8</FixedValue>
+            </LocationInContainerInBits>
+          </ParameterRefEntry>
+          <ParameterRefEntry parameterRef="SUB_BIT">
+            <LocationInContainerInBits referenceLocation="previousEntry">
+              <FixedValue>3</FixedValue>
+            </LocationInContainerInBits>
+          </ParameterRefEntry>
+          <ParameterRefEntry parameterRef="TAIL">
+            <LocationInContainerInBits referenceLocation="containerStart">
+              <FixedValue>40</FixedValue>
+            </LocationInContainerInBits>
+          </ParameterRefEntry>
+        </EntryList>
+      </SequenceContainer>
+      <SequenceContainer name="LocationDynamic">
+        <BaseContainer containerRef="LocationBase">
+          <RestrictionCriteria>
+            <Comparison parameterRef="PKT_TYPE" value="2" useCalibratedValue="false"/>
+          </RestrictionCriteria>
+        </BaseContainer>
+        <EntryList>
+          <ParameterRefEntry parameterRef="LEN"/>
+          <ParameterRefEntry parameterRef="BLOB">
+            <LocationInContainerInBits referenceLocation="previousEntry">
+              <FixedValue>8</FixedValue>
+            </LocationInContainerInBits>
+          </ParameterRefEntry>
+          <ParameterRefEntry parameterRef="AFTER"/>
+        </EntryList>
+      </SequenceContainer>
+    </ContainerSet>
+  </TelemetryMetaData>
+</SpaceSystem>"#;
+
+/// XTCE 1.2 definition exercising fixed-count `RepeatEntry` over both a parameter (4 unaligned
+/// 12-bit sensor samples) and a nested `ContainerRefEntry`.
+const REPEAT_XTCE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<SpaceSystem xmlns="http://www.omg.org/spec/XTCE/20180204" name="RepeatTest">
+  <TelemetryMetaData>
+    <ParameterTypeSet>
+      <IntegerParameterType name="U4_T"><IntegerDataEncoding sizeInBits="4" encoding="unsigned"/></IntegerParameterType>
+      <IntegerParameterType name="U8_T"><IntegerDataEncoding sizeInBits="8" encoding="unsigned"/></IntegerParameterType>
+      <IntegerParameterType name="U12_T"><IntegerDataEncoding sizeInBits="12" encoding="unsigned"/></IntegerParameterType>
+      <IntegerParameterType name="I12_T"><IntegerDataEncoding sizeInBits="12" encoding="twosComplement"/></IntegerParameterType>
+    </ParameterTypeSet>
+    <ParameterSet>
+      <Parameter name="PKT_TYPE" parameterTypeRef="U8_T"/>
+      <Parameter name="SAMPLE" parameterTypeRef="U12_T"/>
+      <Parameter name="TAIL" parameterTypeRef="U8_T"/>
+      <Parameter name="CH_ID" parameterTypeRef="U4_T"/>
+      <Parameter name="CH_VAL" parameterTypeRef="I12_T"/>
+    </ParameterSet>
+    <ContainerSet>
+      <SequenceContainer name="ChannelPair" abstract="true">
+        <EntryList>
+          <ParameterRefEntry parameterRef="CH_ID"/>
+          <ParameterRefEntry parameterRef="CH_VAL"/>
+        </EntryList>
+      </SequenceContainer>
+      <SequenceContainer name="RepeatBase" abstract="true">
+        <EntryList>
+          <ParameterRefEntry parameterRef="PKT_TYPE"/>
+        </EntryList>
+      </SequenceContainer>
+      <SequenceContainer name="SensorBlock">
+        <BaseContainer containerRef="RepeatBase">
+          <RestrictionCriteria>
+            <Comparison parameterRef="PKT_TYPE" value="1" useCalibratedValue="false"/>
+          </RestrictionCriteria>
+        </BaseContainer>
+        <EntryList>
+          <ParameterRefEntry parameterRef="SAMPLE">
+            <RepeatEntry><Count><FixedValue>4</FixedValue></Count></RepeatEntry>
+          </ParameterRefEntry>
+          <ParameterRefEntry parameterRef="TAIL"/>
+        </EntryList>
+      </SequenceContainer>
+      <SequenceContainer name="PairBlock">
+        <BaseContainer containerRef="RepeatBase">
+          <RestrictionCriteria>
+            <Comparison parameterRef="PKT_TYPE" value="2" useCalibratedValue="false"/>
+          </RestrictionCriteria>
+        </BaseContainer>
+        <EntryList>
+          <ContainerRefEntry containerRef="ChannelPair">
+            <RepeatEntry><Count><FixedValue>3</FixedValue></Count></RepeatEntry>
+          </ContainerRefEntry>
+        </EntryList>
+      </SequenceContainer>
+    </ContainerSet>
+  </TelemetryMetaData>
+</SpaceSystem>"#;
 
 /// XTCE 1.2 definition matching ECSS-E-ST-70-41C (PUS-C) telemetry frames emitted by `xtce-pus`.
 const ECSS_PUS_XTCE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>

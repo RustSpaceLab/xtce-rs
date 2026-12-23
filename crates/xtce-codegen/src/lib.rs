@@ -14,9 +14,9 @@
 //! fallback would make a generated-versus-interpreted benchmark meaningless, and would hide
 //! from the caller that half their database is not actually compiled.
 //!
-//! In practice that rules out `LocationInContainerInBits`, `RepeatEntry`, `BooleanExpression`
-//! restriction criteria, and calibrators selected by context rather than declared as the
-//! default.
+//! In practice that rules out dynamic or backwards `LocationInContainerInBits` offsets,
+//! `containerEnd`/`nextEntry` anchors, dynamic `RepeatEntry` counts, `IncludeCondition`,
+//! `MathOperationCalibrator`, and `CustomAlgorithm`.
 //! The interpreted decoder in `xtce-decode` handles all of them and is the fallback the
 //! caller chooses explicitly.
 //!

@@ -10,8 +10,9 @@ use std::collections::HashMap;
 
 use xtce_model::{
     BooleanExpr, Calibrator, Charset, CompareOp, ComparisonValue, ContainerId, DataEncoding,
-    EntryKind, FloatCoding, IntegerCoding, LinearAdjustment, MatchCriteria, Operand, ParamId,
-    PolynomialTerm, SizeSpec, Spline, StringDelimiter, TypeKind, XtceDb,
+    EntryKind, FloatCoding, IntegerCoding, LinearAdjustment, LocationReference, MatchCriteria,
+    Operand, ParamId, PolynomialTerm, RepeatCount, SizeSpec, Spline, StringDelimiter, TypeKind,
+    XtceDb,
 };
 
 use crate::CodegenError;
@@ -481,6 +482,10 @@ struct Builder<'db> {
 /// Guards against a `<ContainerRefEntry>` cycle, matching the decoder's own limit.
 const MAX_DEPTH: usize = 64;
 
+/// Guards against a `<RepeatEntry>` expanding into an unbounded number of fields, matching
+/// `xtce-model`'s ceiling for expanded arrays and aggregates.
+const MAX_REPEAT_FIELDS: usize = 4096;
+
 /// How far into the packet the layout has reached, while it is still knowable.
 ///
 /// XTCE gives a fixed value as `hexBinary` and its width separately, and does not require the
@@ -541,6 +546,53 @@ impl CursorExt for Cursor {
             _ => None,
         }
     }
+}
+
+/// Resolves a fixed `<LocationInContainerInBits>` against the container start or current cursor.
+fn resolve_location(
+    location: xtce_model::Location,
+    container_start: Cursor,
+    current: Cursor,
+    container_name: &str,
+) -> Result<usize, CodegenError> {
+    let refuse = |reason: &'static str| CodegenError::Unsupported {
+        element: "LocationInContainerInBits".to_owned(),
+        container: container_name.to_owned(),
+        reason,
+    };
+
+    let base = match location.reference {
+        LocationReference::PreviousEntry => current,
+        LocationReference::ContainerStart => container_start,
+        LocationReference::ContainerEnd | LocationReference::NextEntry => {
+            return Err(refuse(
+                "referenceLocation containerEnd/nextEntry needs a container size not known \
+                 until decoding finishes; the interpreter handles it",
+            ));
+        }
+    };
+    let (Some(base), Some(current_pos)) = (base, current) else {
+        return Err(refuse(
+            "the entry sits after a data-dependent width, so its offset is not known at \
+             generation time",
+        ));
+    };
+    let Ok(delta) = usize::try_from(location.offset_in_bits) else {
+        return Err(refuse(
+            "a negative LocationInContainerInBits offset is not compiled",
+        ));
+    };
+    let Some(target) = base.checked_add(delta) else {
+        return Err(refuse(
+            "LocationInContainerInBits offset overflows the packet cursor",
+        ));
+    };
+    if target < current_pos {
+        return Err(refuse(
+            "a backwards or overlapping LocationInContainerInBits offset is not compiled",
+        ));
+    }
+    Ok(target)
 }
 
 impl<'db> Builder<'db> {
@@ -634,6 +686,7 @@ impl<'db> Builder<'db> {
             });
         }
         let container_name = self.container_name(id)?.to_owned();
+        let container_start = *offset;
 
         for entry in self.db.container_entries(id) {
             if entry.include_condition.is_some() {
@@ -643,17 +696,23 @@ impl<'db> Builder<'db> {
                     reason: "conditional entry inclusion depends on packet content; the interpreter handles it",
                 });
             }
-            if entry.location.is_some() {
-                return Err(CodegenError::Unsupported {
-                    element: "LocationInContainerInBits".to_owned(),
-                    container: container_name.clone(),
-                    reason: "explicit placement is not compiled; the interpreter handles it",
-                });
+            if let Some(location) = entry.location {
+                let target = resolve_location(location, container_start, *offset, &container_name)?;
+                *offset = Some(target);
             }
             let repeat = match entry.repeat {
                 None => 1,
-                Some(xtce_model::RepeatCount::Fixed(n)) => n,
-                Some(xtce_model::RepeatCount::Dynamic { .. }) => {
+                Some(RepeatCount::Fixed(n)) => {
+                    if n as usize > MAX_REPEAT_FIELDS {
+                        return Err(CodegenError::Unsupported {
+                            element: "RepeatEntry".to_owned(),
+                            container: container_name.clone(),
+                            reason: "repeat count exceeds the 4096-field ceiling",
+                        });
+                    }
+                    n
+                }
+                Some(RepeatCount::Dynamic { .. }) => {
                     return Err(CodegenError::Unsupported {
                         element: "RepeatEntry".to_owned(),
                         container: container_name.clone(),
@@ -664,9 +723,15 @@ impl<'db> Builder<'db> {
 
             match entry.kind {
                 EntryKind::Container(child) => {
-                    for _ in 0..repeat {
-                        self.flatten(child, fields, fixed, offset, depth + 1)?;
-                    }
+                    self.flatten_container_entry(
+                        child,
+                        repeat,
+                        fields,
+                        fixed,
+                        offset,
+                        depth,
+                        &container_name,
+                    )?;
                 }
                 EntryKind::FixedValue {
                     name,
@@ -699,20 +764,104 @@ impl<'db> Builder<'db> {
                     });
                 }
                 EntryKind::Parameter(parameter) => {
-                    if repeat != 1 {
-                        // A repeated parameter overwrites itself; only the cursor advance
-                        // survives, which a struct field cannot express.
-                        return Err(CodegenError::Unsupported {
-                            element: "RepeatEntry".to_owned(),
-                            container: container_name.clone(),
-                            reason: "a repeated parameter has no single value to store",
-                        });
-                    }
-                    let field = self.field(parameter, *offset, fields, &container_name)?;
-                    *offset = offset.advance(field.width);
-                    fields.push(field);
+                    self.flatten_parameter_entry(
+                        parameter,
+                        repeat,
+                        fields,
+                        offset,
+                        &container_name,
+                    )?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flatten_container_entry(
+        &mut self,
+        child: ContainerId,
+        repeat: u32,
+        fields: &mut Vec<Field>,
+        fixed: &mut Vec<FixedBits>,
+        offset: &mut Cursor,
+        depth: usize,
+        container_name: &str,
+    ) -> Result<(), CodegenError> {
+        let repeat_start = fields.len();
+        for index in 0..repeat {
+            let before = fields.len();
+            if repeat > 1 && before - repeat_start >= MAX_REPEAT_FIELDS {
+                return Err(CodegenError::Unsupported {
+                    element: "RepeatEntry".to_owned(),
+                    container: container_name.to_owned(),
+                    reason: "repeated entry exceeds the 4096-field ceiling",
+                });
+            }
+            self.flatten(child, fields, fixed, offset, depth + 1)?;
+            if repeat > 1 {
+                if fields.len() - repeat_start > MAX_REPEAT_FIELDS {
+                    return Err(CodegenError::Unsupported {
+                        element: "RepeatEntry".to_owned(),
+                        container: container_name.to_owned(),
+                        reason: "repeated entry exceeds the 4096-field ceiling",
+                    });
+                }
+                if offset.is_none()
+                    || fields[before..]
+                        .iter()
+                        .any(|field| field.static_span().is_none())
+                {
+                    return Err(CodegenError::Unsupported {
+                        element: "RepeatEntry".to_owned(),
+                        container: container_name.to_owned(),
+                        reason: "a repeated container entry must have a fixed width and offset",
+                    });
+                }
+                for field in &mut fields[before..] {
+                    field.xtce_name = format!("{}_{index}", field.xtce_name);
+                    field.ident = field_ident(&field.xtce_name);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn flatten_parameter_entry(
+        &mut self,
+        parameter: ParamId,
+        repeat: u32,
+        fields: &mut Vec<Field>,
+        offset: &mut Cursor,
+        container_name: &str,
+    ) -> Result<(), CodegenError> {
+        if repeat > 1 {
+            let repeat_start = fields.len();
+            for index in 0..repeat {
+                if fields.len() - repeat_start >= MAX_REPEAT_FIELDS {
+                    return Err(CodegenError::Unsupported {
+                        element: "RepeatEntry".to_owned(),
+                        container: container_name.to_owned(),
+                        reason: "repeated entry exceeds the 4096-field ceiling",
+                    });
+                }
+                let mut field = self.field(parameter, *offset, fields, container_name)?;
+                if matches!(field.width, Width::Dynamic { .. }) || field.bit_offset.is_none() {
+                    return Err(CodegenError::Unsupported {
+                        element: "RepeatEntry".to_owned(),
+                        container: container_name.to_owned(),
+                        reason: "a repeated parameter must have a fixed width and offset",
+                    });
+                }
+                field.xtce_name = format!("{}_{index}", field.xtce_name);
+                field.ident = field_ident(&field.xtce_name);
+                *offset = offset.advance(field.width);
+                fields.push(field);
+            }
+        } else if repeat == 1 {
+            let field = self.field(parameter, *offset, fields, container_name)?;
+            *offset = offset.advance(field.width);
+            fields.push(field);
         }
         Ok(())
     }
