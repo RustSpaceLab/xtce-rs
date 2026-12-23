@@ -27,6 +27,7 @@ mod import;
 mod info;
 mod listen;
 mod lsp;
+mod parquet_out;
 mod pcap;
 mod pus;
 mod sim;
@@ -82,6 +83,10 @@ enum Command {
         /// Output format.
         #[arg(long, value_enum, default_value_t = decode::Format::Table)]
         format: decode::Format,
+
+        /// Write decoded output to this file instead of standard output (required for --format parquet).
+        #[arg(long, short)]
+        out: Option<PathBuf>,
 
         /// Also show the raw value alongside the engineering value.
         #[arg(long)]
@@ -398,6 +403,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             limit,
             params,
             format,
+            out,
             raw,
             no_summary,
             tm_frame_len,
@@ -411,6 +417,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             limit,
             only: &params,
             format,
+            out: out.as_deref(),
             show_raw: raw,
             no_summary,
             tm_frame_len,

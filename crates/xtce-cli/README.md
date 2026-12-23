@@ -18,9 +18,10 @@ $ cargo install xtce-cli
 # 1. Inspect an XTCE definition (parameters, containers, telecommands)
 $ xtce info mission.xml --verbose
 
-# 2. Decode a CCSDS packet stream (from a file or '-' standard input) as a table, JSONL, or CSV
+# 2. Decode a CCSDS packet stream (from a file or '-' standard input) as a table, JSONL, CSV, or Apache Parquet
 $ xtce decode mission.xml downlink.dat --format table
 $ xtce decode mission.xml downlink.dat --format csv --raw > telemetry.csv
+$ xtce decode mission.xml downlink.bin --format parquet -o telemetry.parquet
 $ cat downlink.dat | xtce decode mission.xml - --param 'ADGPSPOS*' --no-summary
 
 # 3. Compile an XTCE definition into a zero-allocation static Rust decoder
