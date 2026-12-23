@@ -22,37 +22,41 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          # Build both macOS architectures on the current arm64 macOS runner image (`macos-latest`).
-          # Cross-compiling x86_64 from arm64 needs nothing but the target, which dtolnay/rust-toolchain installs below.
+            targets:
+              - x86_64-unknown-linux-gnu
+            toolchain_targets: x86_64-unknown-linux-gnu
+          # Build both macOS architectures sequentially on a single `macos-latest` arm64 runner
+          # so release tags never stall waiting for two concurrent macOS arm64 runners.
           - os: macos-latest
-            target: x86_64-apple-darwin
-          - os: macos-latest
-            target: aarch64-apple-darwin
+            targets:
+              - x86_64-apple-darwin
+              - aarch64-apple-darwin
+            toolchain_targets: x86_64-apple-darwin, aarch64-apple-darwin
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.toolchain_targets }}
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p xtce-cli --target ${{ matrix.target }}
-      - name: Strip and measure
+      - name: Build, strip, measure, and package
         run: |
-          bin="target/${{ matrix.target }}/release/xtce"
-          before=$(wc -c < "$bin")
-          strip "$bin"
-          after=$(wc -c < "$bin")
-          printf '| `%s` | %s | %s |\n' "${{ matrix.target }}" "$before" "$after" > size.md
+          : > size.md
+          for target in ${{ join(matrix.targets, ' ') }}; do
+            cargo build --release -p xtce-cli --target "$target"
+            bin="target/${target}/release/xtce"
+            before=$(wc -c < "$bin")
+            strip "$bin"
+            after=$(wc -c < "$bin")
+            printf '| `%s` | %s | %s |\n' "$target" "$before" "$after" >> size.md
+            tar -czf "xtce-${{ github.ref_name }}-${target}.tar.gz" \
+              -C "target/${target}/release" xtce
+          done
           cat size.md
-      - name: Package
-        run: |
-          tar -czf "xtce-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" \
-            -C "target/${{ matrix.target }}/release" xtce
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}
+          name: ${{ matrix.os }}
           path: |
-            xtce-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
+            xtce-${{ github.ref_name }}-*.tar.gz
             size.md
 
   release:
