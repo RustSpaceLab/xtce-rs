@@ -415,18 +415,22 @@ fn container(plan: &ContainerPlan) -> TokenStream {
 /// of where it last appears — which is what assigning twice into a Python dictionary does,
 /// and therefore what the interpreter does.
 fn reported_fields(fields: &[Field]) -> Vec<usize> {
-    let mut last_of: std::collections::HashMap<xtce_model::ParamId, usize> =
+    let mut last_of: std::collections::HashMap<(xtce_model::ParamId, &str), usize> =
         std::collections::HashMap::new();
     for (index, field) in fields.iter().enumerate() {
-        last_of.insert(field.parameter, index);
+        last_of.insert((field.parameter, field.xtce_name.as_str()), index);
     }
 
     let mut seen = std::collections::HashSet::new();
     fields
         .iter()
         .enumerate()
-        .filter(|(_, field)| seen.insert(field.parameter))
-        .filter_map(|(_, field)| last_of.get(&field.parameter).copied())
+        .filter(|(_, field)| seen.insert((field.parameter, field.xtce_name.as_str())))
+        .filter_map(|(_, field)| {
+            last_of
+                .get(&(field.parameter, field.xtce_name.as_str()))
+                .copied()
+        })
         .collect()
 }
 
@@ -580,7 +584,8 @@ fn decode_body(plan: &ContainerPlan) -> TokenStream {
 
     for (index, field) in plan.fields.iter().enumerate() {
         if Some(index) == first_dynamic {
-            let start = Literal::usize_unsuffixed(plan.static_prefix_bits);
+            let start =
+                Literal::usize_unsuffixed(field.bit_offset.unwrap_or(plan.static_prefix_bits));
             // `mut` only where something moves it: if the dynamic field is the last one,
             // nothing reads the cursor again and the generated code would warn.
             let cursor = if index == last {

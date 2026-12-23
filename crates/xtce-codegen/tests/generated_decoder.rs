@@ -333,7 +333,7 @@ fn constructs_outside_the_compilable_subset_are_refused() {
 
     let flag = r#"<IntegerParameterType name="F"><IntegerDataEncoding sizeInBits="4" encoding="unsigned"/></IntegerParameterType>"#;
 
-    let cases: [(&str, String, &str); 6] = [
+    let cases: [(&str, String, &str); 13] = [
         (
             // Three bits of padding put the string off a byte boundary, so it cannot be a
             // slice of the packet and copying it would mean allocating.
@@ -380,6 +380,76 @@ fn constructs_outside_the_compilable_subset_are_refused() {
                 r#"<ParameterRefEntry parameterRef="A"/>"#,
             ),
             "SplineCalibrator",
+        ),
+        (
+            // containerEnd cannot be placed before decoding finishes.
+            "location relative to containerEnd",
+            definition(
+                r#"<IntegerParameterType name="V"><IntegerDataEncoding sizeInBits="8" encoding="unsigned"/></IntegerParameterType>"#,
+                r#"<Parameter name="A" parameterTypeRef="V"/>"#,
+                r#"<ParameterRefEntry parameterRef="A"><LocationInContainerInBits referenceLocation="containerEnd"><FixedValue>8</FixedValue></LocationInContainerInBits></ParameterRefEntry>"#,
+            ),
+            "LocationInContainerInBits",
+        ),
+        (
+            // nextEntry also depends on a size not known in advance.
+            "location relative to nextEntry",
+            definition(
+                r#"<IntegerParameterType name="V"><IntegerDataEncoding sizeInBits="8" encoding="unsigned"/></IntegerParameterType>"#,
+                r#"<Parameter name="A" parameterTypeRef="V"/>"#,
+                r#"<ParameterRefEntry parameterRef="A"><LocationInContainerInBits referenceLocation="nextEntry"><FixedValue>8</FixedValue></LocationInContainerInBits></ParameterRefEntry>"#,
+            ),
+            "LocationInContainerInBits",
+        ),
+        (
+            // Jumping backwards overlaps already-placed bits.
+            "overlapping backwards containerStart location",
+            definition(
+                r#"<IntegerParameterType name="V"><IntegerDataEncoding sizeInBits="16" encoding="unsigned"/></IntegerParameterType>"#,
+                r#"<Parameter name="A" parameterTypeRef="V"/><Parameter name="B" parameterTypeRef="V"/>"#,
+                r#"<ParameterRefEntry parameterRef="A"/><ParameterRefEntry parameterRef="B"><LocationInContainerInBits referenceLocation="containerStart"><FixedValue>8</FixedValue></LocationInContainerInBits></ParameterRefEntry>"#,
+            ),
+            "LocationInContainerInBits",
+        ),
+        (
+            // Negative offsets are refused.
+            "negative previousEntry location",
+            definition(
+                r#"<IntegerParameterType name="V"><IntegerDataEncoding sizeInBits="16" encoding="unsigned"/></IntegerParameterType>"#,
+                r#"<Parameter name="A" parameterTypeRef="V"/><Parameter name="B" parameterTypeRef="V"/>"#,
+                r#"<ParameterRefEntry parameterRef="A"/><ParameterRefEntry parameterRef="B"><LocationInContainerInBits referenceLocation="previousEntry"><FixedValue>-4</FixedValue></LocationInContainerInBits></ParameterRefEntry>"#,
+            ),
+            "LocationInContainerInBits",
+        ),
+        (
+            // Dynamic RepeatEntry depends on packet content.
+            "dynamic repeat count",
+            definition(
+                r#"<IntegerParameterType name="V"><IntegerDataEncoding sizeInBits="8" encoding="unsigned"/></IntegerParameterType>"#,
+                r#"<Parameter name="N" parameterTypeRef="V"/><Parameter name="X" parameterTypeRef="V"/>"#,
+                r#"<ParameterRefEntry parameterRef="N"/><ParameterRefEntry parameterRef="X"><RepeatEntry><Count><DynamicValue><ParameterInstanceRef parameterRef="N" useCalibratedValue="false"/></DynamicValue></Count></RepeatEntry></ParameterRefEntry>"#,
+            ),
+            "RepeatEntry",
+        ),
+        (
+            // Fixed RepeatEntry above the 4096-field ceiling is refused.
+            "repeat count above 4096 ceiling",
+            definition(
+                r#"<IntegerParameterType name="V"><IntegerDataEncoding sizeInBits="8" encoding="unsigned"/></IntegerParameterType>"#,
+                r#"<Parameter name="X" parameterTypeRef="V"/>"#,
+                r#"<ParameterRefEntry parameterRef="X"><RepeatEntry><Count><FixedValue>4097</FixedValue></Count></RepeatEntry></ParameterRefEntry>"#,
+            ),
+            "RepeatEntry",
+        ),
+        (
+            // Repeating a dynamically sized entry cannot be statically unrolled.
+            "repeat wrapping dynamic-width field",
+            definition(
+                r#"<IntegerParameterType name="U8"><IntegerDataEncoding sizeInBits="8" encoding="unsigned"/></IntegerParameterType><BinaryParameterType name="B"><BinaryDataEncoding><SizeInBits><DynamicValue><ParameterInstanceRef parameterRef="N" useCalibratedValue="false"/><LinearAdjustment slope="8" intercept="0"/></DynamicValue></SizeInBits></BinaryDataEncoding></BinaryParameterType>"#,
+                r#"<Parameter name="N" parameterTypeRef="U8"/><Parameter name="D" parameterTypeRef="B"/>"#,
+                r#"<ParameterRefEntry parameterRef="N"/><ParameterRefEntry parameterRef="D"><RepeatEntry><Count><FixedValue>2</FixedValue></Count></RepeatEntry></ParameterRefEntry>"#,
+            ),
+            "RepeatEntry",
         ),
         (
             // A second control, and the one that would have failed before calibration

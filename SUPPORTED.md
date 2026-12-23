@@ -183,7 +183,10 @@ and would make a generated-versus-interpreted benchmark meaningless.
 | An `ArgumentAssignment` on an enumerated argument | Yes | `argumentValue` is a calibrated value, so it compares labels — see the enumeration row above |
 | `FixedValueEntry` | Yes | the decoder steps over the bits; `ContainerPlan::fixed` carries them for an encoder, reduced to the declared width — a wider `binaryValue` truncates from the left, a narrower one zero-extends |
 | A `FixedValueEntry` after a data-dependent width | Refused | where its bits go is not known at generation time |
-| `LocationInContainerInBits`, `RepeatEntry` | Refused | |
+| `LocationInContainerInBits` (`containerStart`, `previousEntry`, fixed non-negative offset) | Yes | advances the compile-time bit cursor; gap bits are zero-filled on encode; negative, backwards/overlapping, and post-dynamic offsets are refused |
+| `LocationInContainerInBits` (`containerEnd`, `nextEntry`) | Refused | needs a container size not known until decoding finishes |
+| `RepeatEntry` with a fixed `Count` | Yes | unrolled at plan time into indexed fields (`<PARAM>_0`, `<PARAM>_1`, …), capped at 4096 fields; `encode` packs every unrolled field; wrapping dynamic or unsupported entries is refused |
+| `RepeatEntry` with `DynamicValue` | Refused | dynamic repeat count depends on packet content; the interpreter handles it |
 | `BooleanExpression`: `Condition`, `ANDedConditions`, `ORedConditions` | Yes | nested, against a literal; two inheritors that both match are still `Ambiguous` |
 | A `Condition` between two parameters | Refused | five type-pair cases and a Python-compatibility answer for text against a number; nothing in reach uses one |
 | A `Condition` with a literal on the left | Refused | the interpreter compares it as text there |
