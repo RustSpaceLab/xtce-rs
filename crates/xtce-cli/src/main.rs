@@ -105,7 +105,7 @@ enum Command {
         out: Option<PathBuf>,
     },
 
-    /// Multi-target XTCE mission compiler (rust-ground, wireshark, json-schema, docs, dashboard, c-header, python-ctypes).
+    /// Multi-target XTCE mission compiler (rust-ground, wireshark, json-schema, docs, dashboard, c-header, python-ctypes, openmct).
     Compile {
         /// XTCE definition. Use '-' to read from standard input.
         definition: PathBuf,
