@@ -125,3 +125,15 @@ pub mod jpss {
 pub mod ecss_pus {
     include!(concat!(env!("OUT_DIR"), "/ecss_pus.rs"));
 }
+
+/// Fixed-offset `LocationInContainerInBits` (`previousEntry`, `containerStart`, and gap bits).
+#[allow(dead_code, clippy::all, clippy::pedantic)]
+pub mod location_in_container {
+    include!(concat!(env!("OUT_DIR"), "/location_in_container.rs"));
+}
+
+/// Fixed-count `RepeatEntry` unrolled into indexed `#![no_std]` struct fields.
+#[allow(dead_code, clippy::all, clippy::pedantic)]
+pub mod repeat_entry {
+    include!(concat!(env!("OUT_DIR"), "/repeat_entry.rs"));
+}
