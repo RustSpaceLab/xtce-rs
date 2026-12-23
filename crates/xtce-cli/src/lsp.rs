@@ -112,7 +112,11 @@ impl LspServer {
         match method.as_str() {
             "initialize" => {
                 if let Some(id) = id_raw {
-                    let result = r#"{"capabilities":{"textDocumentSync":1,"hoverProvider":true,"definitionProvider":true,"documentSymbolProvider":true,"completionProvider":{"triggerCharacters":["\"","="]}},"serverInfo":{"name":"xtce-lsp","version":"0.2.2"}}"#;
+                    let result = concat!(
+                        r#"{"capabilities":{"textDocumentSync":1,"hoverProvider":true,"definitionProvider":true,"documentSymbolProvider":true,"completionProvider":{"triggerCharacters":["\"","="]}},"serverInfo":{"name":"xtce-lsp","version":""#,
+                        env!("CARGO_PKG_VERSION"),
+                        r#""}}"#
+                    );
                     write_rpc_result(out, &id, result)?;
                 }
             }
