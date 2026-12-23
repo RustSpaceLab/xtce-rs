@@ -1,0 +1,26 @@
+name: XTCE CI Gate (Dogfood)
+
+on:
+  pull_request:
+    paths:
+      - "action.yml"
+      - "testdata/spp/jpss/jpss1_geolocation_xtce_v1.xml"
+      - ".github/workflows/xtce-ci-gate.yml"
+  workflow_dispatch:
+
+jobs:
+  xtce-gate:
+    name: Validate & Diff JPSS-1 XTCE Definition
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run RustSpaceLab XTCE CI Gate
+        uses: ./
+        with:
+          definition: testdata/spp/jpss/jpss1_geolocation_xtce_v1.xml
+          baseline: testdata/spp/jpss/jpss1_geolocation_xtce_v1.xml
+          xtce-version: local
+          fail-on-breaking: "true"
+          write-summary: "true"
