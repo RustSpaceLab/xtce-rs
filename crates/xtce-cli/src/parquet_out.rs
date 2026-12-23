@@ -425,8 +425,10 @@ const fn raw_data_type(ty: Option<&ParameterType>) -> DataType {
 
 /// Claims a column name unique within `used`, appending a numeric suffix only on collision.
 fn claim_unique_name(used: &mut HashSet<String>, preferred: &str) -> String {
-    if used.insert(preferred.to_owned()) {
-        return preferred.to_owned();
+    if !used.contains(preferred) {
+        let owned = preferred.to_owned();
+        used.insert(owned.clone());
+        return owned;
     }
     let mut candidate = String::with_capacity(preferred.len() + 8);
     let mut suffix = 2usize;
@@ -434,11 +436,12 @@ fn claim_unique_name(used: &mut HashSet<String>, preferred: &str) -> String {
         candidate.clear();
         let _ = write!(candidate, "{preferred}_{suffix}");
         if !used.contains(&candidate) {
-            used.insert(candidate.clone());
-            return candidate;
+            break;
         }
         suffix += 1;
     }
+    used.insert(candidate.clone());
+    candidate
 }
 
 /// Appends one packet's value (or `NULL` if absent from this container) to `slot`.
