@@ -4,6 +4,10 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Instant;
 
+use xtce_decode::aos_frame::{
+    AOS_FECF_LEN, AOS_MAX_VCID, AOS_MPDU_HEADER_LEN, AOS_OCF_LEN, AOS_PRIMARY_HEADER_LEN,
+    AosFrameConfig, AosFrameReassembler,
+};
 use xtce_decode::tm_frame::{
     TM_FECF_LEN, TM_PRIMARY_HEADER_LEN, TmFrameConfig, TmFrameReassembler,
 };
@@ -26,6 +30,7 @@ pub enum Format {
 }
 
 /// Everything `xtce decode` was asked to do.
+#[allow(clippy::struct_excessive_bools)]
 pub struct Options<'a> {
     pub definition: &'a Path,
     pub packets: &'a Path,
@@ -40,6 +45,11 @@ pub struct Options<'a> {
     pub tm_frame_len: Option<usize>,
     pub tm_fecf: bool,
     pub tm_vcid: Option<u8>,
+    pub aos_frame_len: Option<usize>,
+    pub aos_insert_zone: usize,
+    pub aos_ocf: bool,
+    pub aos_fecf: bool,
+    pub aos_vcid: Option<u8>,
 }
 
 fn open_packet_source(packets: &Path) -> std::io::Result<Box<dyn Read>> {
@@ -109,6 +119,15 @@ struct DecodeCounters {
     trailing: usize,
 }
 
+fn validate_frame_options(options: &Options<'_>) -> Result<(), Box<dyn std::error::Error>> {
+    if options.tm_frame_len.is_some() && options.aos_frame_len.is_some() {
+        return Err("cannot specify both --tm-frame-len and --aos-frame-len".into());
+    }
+    validate_tm_options(options)?;
+    validate_aos_options(options)?;
+    Ok(())
+}
+
 fn validate_tm_options(options: &Options<'_>) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(frame_len) = options.tm_frame_len {
         let min_len = TM_PRIMARY_HEADER_LEN + if options.tm_fecf { TM_FECF_LEN } else { 0 };
@@ -122,6 +141,35 @@ fn validate_tm_options(options: &Options<'_>) -> Result<(), Box<dyn std::error::
         }
     } else if options.tm_fecf || options.tm_vcid.is_some() {
         return Err("--tm-fecf and --tm-vcid require --tm-frame-len".into());
+    }
+    Ok(())
+}
+
+fn validate_aos_options(options: &Options<'_>) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(frame_len) = options.aos_frame_len {
+        let trailer_len = (if options.aos_ocf { AOS_OCF_LEN } else { 0 })
+            + (if options.aos_fecf { AOS_FECF_LEN } else { 0 });
+        let min_len = AOS_PRIMARY_HEADER_LEN
+            .saturating_add(options.aos_insert_zone)
+            .saturating_add(AOS_MPDU_HEADER_LEN)
+            .saturating_add(trailer_len);
+        if frame_len < min_len {
+            return Err(format!("--aos-frame-len must be at least {min_len} bytes").into());
+        }
+        if let Some(vcid) = options.aos_vcid {
+            if vcid > AOS_MAX_VCID {
+                return Err(format!("--aos-vcid must be in 0..=63, got {vcid}").into());
+            }
+        }
+    } else if options.aos_insert_zone != 0
+        || options.aos_ocf
+        || options.aos_fecf
+        || options.aos_vcid.is_some()
+    {
+        return Err(
+            "--aos-insert-zone, --aos-ocf, --aos-fecf, and --aos-vcid require --aos-frame-len"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -153,7 +201,7 @@ pub fn run(options: &Options<'_>) -> Result<(), Box<dyn std::error::Error>> {
     if options.definition.as_os_str() == "-" && options.packets.as_os_str() == "-" {
         return Err("cannot read both definition and packets from standard input".into());
     }
-    validate_tm_options(options)?;
+    validate_frame_options(options)?;
     validate_output_options(options)?;
 
     let load_start = Instant::now();
@@ -389,11 +437,13 @@ fn decode_stream_to_sink<R: Read, S: PacketSink>(
     sink: &mut S,
     options: &Options<'_>,
 ) -> Result<DecodeCounters, Box<dyn std::error::Error>> {
-    validate_tm_options(options)?;
+    validate_frame_options(options)?;
     sink.write_header(options)?;
 
     if let Some(frame_len) = options.tm_frame_len {
         decode_tm_frames(decoder, source, sink, options, frame_len)
+    } else if let Some(frame_len) = options.aos_frame_len {
+        decode_aos_frames(decoder, source, sink, options, frame_len)
     } else {
         decode_raw_packets(decoder, source, sink, options)
     }
@@ -436,7 +486,7 @@ fn decode_tm_frames<R: Read, S: PacketSink>(
         if options.limit.is_some_and(|limit| counters.total >= limit) {
             break;
         }
-        if !read_next_tm_frame(&mut source, options.skip_header_bytes, &mut frame_buf)? {
+        if !read_next_frame(&mut source, options.skip_header_bytes, &mut frame_buf, "TM")? {
             break;
         }
         reassembler.push_frame_with(&frame_buf, |packet_bytes| {
@@ -454,10 +504,56 @@ fn decode_tm_frames<R: Read, S: PacketSink>(
     Ok(counters)
 }
 
-fn read_next_tm_frame<R: Read>(
+fn decode_aos_frames<R: Read, S: PacketSink>(
+    decoder: &Decoder<'_>,
+    mut source: R,
+    sink: &mut S,
+    options: &Options<'_>,
+    frame_len: usize,
+) -> Result<DecodeCounters, Box<dyn std::error::Error>> {
+    let mut reassembler = AosFrameReassembler::new(AosFrameConfig {
+        frame_length: frame_len,
+        insert_zone_length: options.aos_insert_zone,
+        has_ocf: options.aos_ocf,
+        has_fecf: options.aos_fecf,
+        virtual_channel: options.aos_vcid,
+    });
+    let mut frame_buf = vec![0u8; frame_len];
+    let mut counters = DecodeCounters::default();
+    let mut sink_error: Option<Box<dyn std::error::Error>> = None;
+
+    loop {
+        if options.limit.is_some_and(|limit| counters.total >= limit) {
+            break;
+        }
+        if !read_next_frame(
+            &mut source,
+            options.skip_header_bytes,
+            &mut frame_buf,
+            "AOS",
+        )? {
+            break;
+        }
+        reassembler.push_frame_with(&frame_buf, |packet_bytes| {
+            if sink_error.is_some() || options.limit.is_some_and(|limit| counters.total >= limit) {
+                return;
+            }
+            if let Err(err) = process_packet(decoder, packet_bytes, sink, options, &mut counters) {
+                sink_error = Some(err);
+            }
+        })?;
+        if let Some(err) = sink_error {
+            return Err(err);
+        }
+    }
+    Ok(counters)
+}
+
+fn read_next_frame<R: Read>(
     source: &mut R,
     skip_header_bytes: usize,
     frame_buf: &mut [u8],
+    label: &str,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let mut skipped = 0usize;
     let mut skip_buf = [0u8; 64];
@@ -479,7 +575,7 @@ fn read_next_tm_frame<R: Read>(
                     return Ok(false);
                 }
                 return Err(format!(
-                    "truncated TM transfer frame: expected {} byte(s), got {read}",
+                    "truncated {label} transfer frame: expected {} byte(s), got {read}",
                     frame_buf.len()
                 )
                 .into());
@@ -1117,6 +1213,11 @@ mod tests {
             tm_frame_len: None,
             tm_fecf: false,
             tm_vcid: None,
+            aos_frame_len: None,
+            aos_insert_zone: 0,
+            aos_ocf: false,
+            aos_fecf: false,
+            aos_vcid: None,
         };
 
         super::write_csv(&mut out, 0, &packet, &options).expect("writes csv");
@@ -1167,6 +1268,11 @@ mod tests {
             tm_frame_len: None,
             tm_fecf: false,
             tm_vcid: None,
+            aos_frame_len: None,
+            aos_insert_zone: 0,
+            aos_ocf: false,
+            aos_fecf: false,
+            aos_vcid: None,
         };
         let result = super::run(&options);
         assert!(result.is_err());
@@ -1193,6 +1299,11 @@ mod tests {
             tm_frame_len: None,
             tm_fecf: false,
             tm_vcid: None,
+            aos_frame_len: None,
+            aos_insert_zone: 0,
+            aos_ocf: false,
+            aos_fecf: false,
+            aos_vcid: None,
         };
         let err = super::run(&missing_out).expect_err("parquet without --out must fail");
         assert!(err.to_string().contains("--out"), "{err}");
@@ -1300,6 +1411,11 @@ mod tests {
             tm_frame_len: Some(16),
             tm_fecf: true,
             tm_vcid: Some(2),
+            aos_frame_len: None,
+            aos_insert_zone: 0,
+            aos_ocf: false,
+            aos_fecf: false,
+            aos_vcid: None,
         };
 
         let mut out = Vec::new();
@@ -1335,6 +1451,11 @@ mod tests {
             tm_frame_len: None,
             tm_fecf: true,
             tm_vcid: None,
+            aos_frame_len: None,
+            aos_insert_zone: 0,
+            aos_ocf: false,
+            aos_fecf: false,
+            aos_vcid: None,
         };
         assert!(super::validate_tm_options(&base).is_err());
 
@@ -1352,5 +1473,194 @@ mod tests {
             ..base
         };
         assert!(super::validate_tm_options(&bad_vcid).is_err());
+    }
+
+    #[test]
+    fn validates_aos_frame_cli_options() {
+        let base = super::Options {
+            definition: std::path::Path::new("dummy.xml"),
+            packets: std::path::Path::new("dummy.bin"),
+            root: None,
+            skip_header_bytes: 0,
+            limit: None,
+            only: &[],
+            format: super::Format::Quiet,
+            out: None,
+            show_raw: false,
+            no_summary: true,
+            tm_frame_len: None,
+            tm_fecf: false,
+            tm_vcid: None,
+            aos_frame_len: None,
+            aos_insert_zone: 0,
+            aos_ocf: false,
+            aos_fecf: false,
+            aos_vcid: None,
+        };
+
+        // AOS modifier flags without --aos-frame-len.
+        let orphan_ocf = super::Options {
+            aos_ocf: true,
+            ..base
+        };
+        assert!(super::validate_frame_options(&orphan_ocf).is_err());
+
+        // Reject simultaneous TM and AOS frame flags.
+        let conflict = super::Options {
+            tm_frame_len: Some(32),
+            aos_frame_len: Some(32),
+            ..base
+        };
+        let err = super::validate_frame_options(&conflict)
+            .expect_err("cannot specify both TM and AOS frame length");
+        assert!(err.to_string().contains("--tm-frame-len"));
+        assert!(err.to_string().contains("--aos-frame-len"));
+
+        // Too short for primary header (6) + insert zone (4) + M_PDU header (2) + OCF (4) + FECF (2) = 18.
+        let too_short = super::Options {
+            aos_frame_len: Some(17),
+            aos_insert_zone: 4,
+            aos_ocf: true,
+            aos_fecf: true,
+            ..base
+        };
+        assert!(super::validate_frame_options(&too_short).is_err());
+
+        // VCID > 63 rejected.
+        let bad_vcid = super::Options {
+            aos_frame_len: Some(32),
+            aos_vcid: Some(64),
+            ..base
+        };
+        assert!(super::validate_frame_options(&bad_vcid).is_err());
+
+        // Valid AOS config passes.
+        let valid = super::Options {
+            aos_frame_len: Some(32),
+            aos_insert_zone: 4,
+            aos_ocf: true,
+            aos_fecf: true,
+            aos_vcid: Some(63),
+            ..base
+        };
+        assert!(super::validate_frame_options(&valid).is_ok());
+    }
+
+    /// Builds a 24-byte AOS Transfer Frame (6 primary + 2 insert + 2 M_PDU + 8 zone + 4 OCF + 2 FECF).
+    fn build_test_aos_frame(vcid: u8, vc_fc: u32, fhp: u16, packet_zone: &[u8]) -> Vec<u8> {
+        assert_eq!(packet_zone.len(), 8);
+        let mut frame = Vec::with_capacity(24);
+        let word0 = (1u16 << 14) | (0x42u16 << 6) | u16::from(vcid & 0x3F);
+        frame.extend_from_slice(&word0.to_be_bytes());
+        frame.extend_from_slice(&vc_fc.to_be_bytes()[1..4]);
+        frame.push(0x00);
+        frame.extend_from_slice(&[0xAA, 0xBB]);
+        frame.extend_from_slice(&(fhp & 0x07FF).to_be_bytes());
+        frame.extend_from_slice(packet_zone);
+        frame.extend_from_slice(&[0x01, 0x02, 0x03, 0x04]);
+        let crc = xtce_decode::tm_frame::crc16_ccitt(&frame);
+        frame.extend_from_slice(&crc.to_be_bytes());
+        assert_eq!(frame.len(), 24);
+        frame
+    }
+
+    #[test]
+    fn decodes_space_packet_fragmented_across_two_aos_transfer_frames() {
+        const AOS_XTCE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xtce:SpaceSystem name="AosMission" xmlns:xtce="http://www.omg.org/spec/XTCE/20180204">
+  <xtce:TelemetryMetaData>
+    <xtce:ParameterTypeSet>
+      <xtce:IntegerParameterType name="U16" signed="false">
+        <xtce:IntegerDataEncoding sizeInBits="16" encoding="unsigned"/>
+      </xtce:IntegerParameterType>
+      <xtce:IntegerParameterType name="U32" signed="false">
+        <xtce:IntegerDataEncoding sizeInBits="32" encoding="unsigned"/>
+      </xtce:IntegerParameterType>
+    </xtce:ParameterTypeSet>
+    <xtce:ParameterSet>
+      <xtce:Parameter name="CCSDS_ID" parameterTypeRef="U16"/>
+      <xtce:Parameter name="CCSDS_SEQ" parameterTypeRef="U16"/>
+      <xtce:Parameter name="CCSDS_LEN" parameterTypeRef="U16"/>
+      <xtce:Parameter name="TEMP_RAW" parameterTypeRef="U32"/>
+      <xtce:Parameter name="VOLT_RAW" parameterTypeRef="U32"/>
+    </xtce:ParameterSet>
+    <xtce:ContainerSet>
+      <xtce:SequenceContainer name="CCSDSPacket">
+        <xtce:EntryList>
+          <xtce:ParameterRefEntry parameterRef="CCSDS_ID"/>
+          <xtce:ParameterRefEntry parameterRef="CCSDS_SEQ"/>
+          <xtce:ParameterRefEntry parameterRef="CCSDS_LEN"/>
+          <xtce:ParameterRefEntry parameterRef="TEMP_RAW"/>
+          <xtce:ParameterRefEntry parameterRef="VOLT_RAW"/>
+        </xtce:EntryList>
+      </xtce:SequenceContainer>
+    </xtce:ContainerSet>
+  </xtce:TelemetryMetaData>
+</xtce:SpaceSystem>
+"#;
+
+        let db = XtceDb::from_xml(AOS_XTCE).expect("valid XTCE definition");
+        let decoder = xtce_decode::Decoder::new(&db).expect("decoder builds");
+
+        // Build one 14-byte CCSDS Space Packet: 6-byte header + two 32-bit telemetry values.
+        let mut space_pkt = Vec::with_capacity(14);
+        space_pkt.extend_from_slice(&0x002Au16.to_be_bytes());
+        space_pkt.extend_from_slice(&0xC001u16.to_be_bytes());
+        space_pkt.extend_from_slice(&7u16.to_be_bytes());
+        space_pkt.extend_from_slice(&0x0000_1234u32.to_be_bytes());
+        space_pkt.extend_from_slice(&0x0000_5678u32.to_be_bytes());
+        assert_eq!(space_pkt.len(), 14);
+
+        let frame1 = build_test_aos_frame(42, 0, 0, &space_pkt[0..8]);
+        let other_vc = build_test_aos_frame(11, 0, 0, &[0xFF; 8]);
+        let oid_frame =
+            build_test_aos_frame(42, 1, xtce_decode::tm_frame::FHP_ONLY_IDLE_DATA, &[0xEE; 8]);
+        let mut pz2 = Vec::with_capacity(8);
+        pz2.extend_from_slice(&space_pkt[8..14]);
+        pz2.extend_from_slice(&[0x07, 0xFF]);
+        let frame2 = build_test_aos_frame(42, 2, 6, &pz2);
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&frame1);
+        stream.extend_from_slice(&other_vc);
+        stream.extend_from_slice(&oid_frame);
+        stream.extend_from_slice(&frame2);
+
+        let options = super::Options {
+            definition: std::path::Path::new("dummy.xml"),
+            packets: std::path::Path::new("dummy.bin"),
+            root: None,
+            skip_header_bytes: 0,
+            limit: None,
+            only: &[],
+            format: super::Format::Jsonl,
+            out: None,
+            show_raw: false,
+            no_summary: true,
+            tm_frame_len: None,
+            tm_fecf: false,
+            tm_vcid: None,
+            aos_frame_len: Some(24),
+            aos_insert_zone: 2,
+            aos_ocf: true,
+            aos_fecf: true,
+            aos_vcid: Some(42),
+        };
+
+        let mut out = Vec::new();
+        let counters =
+            super::decode_stream(&decoder, std::io::Cursor::new(stream), &mut out, &options)
+                .expect("AOS frame stream decodes end-to-end");
+
+        assert_eq!(counters.total, 1);
+        assert_eq!(counters.decoded, 1);
+        assert_eq!(counters.failed, 0);
+        assert_eq!(counters.unrecognised, 0);
+
+        let jsonl = String::from_utf8(out).expect("utf8 jsonl");
+        assert_eq!(
+            jsonl,
+            "{\"packet\":0,\"values\":{\"CCSDS_ID\":42,\"CCSDS_SEQ\":49153,\"CCSDS_LEN\":7,\"TEMP_RAW\":4660,\"VOLT_RAW\":22136}}\n"
+        );
     }
 }

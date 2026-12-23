@@ -748,6 +748,11 @@ mod tests {
             tm_frame_len: None,
             tm_fecf: false,
             tm_vcid: None,
+            aos_frame_len: None,
+            aos_insert_zone: 0,
+            aos_ocf: false,
+            aos_fecf: false,
+            aos_vcid: None,
         })
         .expect("decodes JPSS downlink to parquet");
 
