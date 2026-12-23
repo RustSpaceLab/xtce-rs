@@ -460,11 +460,108 @@ pub enum Calibrator {
     Polynomial(Vec<PolynomialTerm>),
     /// `<xtce:SplineCalibrator>`.
     Spline(Spline),
-    /// A calibrator kind outside this crate's scope, e.g. `MathOperationCalibrator`.
+    /// `<xtce:MathOperationCalibrator>` (Reverse Polish Notation stack expression).
+    MathOperation(Vec<MathOperationElement>),
+    /// A calibrator kind outside this crate's scope, e.g. `CustomAlgorithm`.
     Unsupported {
         /// The element that put the calibrator out of scope.
         element: NameId,
     },
+}
+
+/// One element of an XTCE `<MathOperationCalibrator>` RPN expression.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MathOperationElement {
+    /// `<ValueOperand>`: push a numeric constant onto the RPN stack.
+    Value(f64),
+    /// `<ThisParameterOperand/>`: push the raw parameter value onto the RPN stack.
+    ThisParameter,
+    /// `<Operator>`: apply an RPN operator to the top of the stack.
+    Operator(MathOp),
+}
+
+/// RPN operators defined by OMG XTCE 1.2 `<MathOperationCalibrator>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MathOp {
+    /// `+`
+    Add,
+    /// `-`
+    Sub,
+    /// `*`
+    Mul,
+    /// `/`
+    Div,
+    /// `%`
+    Mod,
+    /// `^` or `y^x`
+    Pow,
+    /// `ln` (natural logarithm)
+    Ln,
+    /// `log` (base-10 logarithm)
+    Log10,
+    /// `e^x` or `exp`
+    Exp,
+    /// `sqrt`
+    Sqrt,
+    /// `abs`
+    Abs,
+    /// `sin`
+    Sin,
+    /// `cos`
+    Cos,
+    /// `tan`
+    Tan,
+    /// `asin`
+    Asin,
+    /// `acos`
+    Acos,
+    /// `atan`
+    Atan,
+    /// `min`
+    Min,
+    /// `max`
+    Max,
+    /// `swap` (swap top two stack entries)
+    Swap,
+    /// `dup` (duplicate top stack entry)
+    Dup,
+    /// `pop` (discard top stack entry)
+    Pop,
+    /// `+/-` or `neg` (negate top stack entry)
+    Neg,
+}
+
+impl MathOp {
+    /// Parses an XTCE `<Operator>` text token into a [`MathOp`].
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        Some(match text.trim() {
+            "+" => Self::Add,
+            "-" => Self::Sub,
+            "*" => Self::Mul,
+            "/" => Self::Div,
+            "%" => Self::Mod,
+            "^" | "y^x" => Self::Pow,
+            "ln" => Self::Ln,
+            "log" | "log10" => Self::Log10,
+            "e^x" | "exp" => Self::Exp,
+            "sqrt" => Self::Sqrt,
+            "abs" => Self::Abs,
+            "sin" => Self::Sin,
+            "cos" => Self::Cos,
+            "tan" => Self::Tan,
+            "asin" => Self::Asin,
+            "acos" => Self::Acos,
+            "atan" => Self::Atan,
+            "min" => Self::Min,
+            "max" => Self::Max,
+            "swap" => Self::Swap,
+            "dup" => Self::Dup,
+            "pop" => Self::Pop,
+            "+/-" | "neg" => Self::Neg,
+            _ => return None,
+        })
+    }
 }
 
 /// One `<xtce:Term>` of a polynomial calibrator.
