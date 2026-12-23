@@ -22,8 +22,11 @@ xtce-pus = { path = "crates/xtce-pus", version = "0.3.0" }
 
 # Keep this list short and justified — see CONTRIBUTING.md rule 7.
 anyhow = "1"
+arrow-array = { version = "54", default-features = false }
+arrow-schema = { version = "54", default-features = false }
 clap = { version = "4", features = ["derive"] }
 criterion = { version = "0.7", features = ["html_reports"] }
+parquet = { version = "54", default-features = false, features = ["arrow", "snap"] }
 prettyplease = "0.2"
 proc-macro2 = "1"
 proptest = "1"

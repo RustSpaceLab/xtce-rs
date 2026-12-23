@@ -19,6 +19,8 @@ pub enum Format {
     Jsonl,
     /// Comma-separated values (CSV) with packet, container, and parameter columns.
     Csv,
+    /// Columnar Apache Parquet file for DuckDB, Polars, and PyArrow analytics (requires --out).
+    Parquet,
     /// Nothing per packet; only the summary.
     Quiet,
 }
@@ -32,6 +34,7 @@ pub struct Options<'a> {
     pub limit: Option<usize>,
     pub only: &'a [String],
     pub format: Format,
+    pub out: Option<&'a Path>,
     pub show_raw: bool,
     pub no_summary: bool,
     pub tm_frame_len: Option<usize>,
@@ -123,6 +126,21 @@ fn validate_tm_options(options: &Options<'_>) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
+fn validate_output_options(options: &Options<'_>) -> Result<(), Box<dyn std::error::Error>> {
+    if options.format == Format::Parquet {
+        match options.out {
+            Some(path) if path.as_os_str() != "-" => {}
+            _ => {
+                return Err(
+                    "--format parquet requires --out <FILE> (Parquet footer metadata cannot be written to standard output)"
+                        .into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Decodes a stream and writes the result.
 ///
 /// # Errors
@@ -136,6 +154,7 @@ pub fn run(options: &Options<'_>) -> Result<(), Box<dyn std::error::Error>> {
         return Err("cannot read both definition and packets from standard input".into());
     }
     validate_tm_options(options)?;
+    validate_output_options(options)?;
 
     let load_start = Instant::now();
     let db = load_definition(options.definition)?;
@@ -149,26 +168,79 @@ pub fn run(options: &Options<'_>) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let source = open_packet_source(options.packets)?;
-    let stdout = std::io::stdout();
-    let mut out = std::io::BufWriter::new(stdout.lock());
+
+    if options.format == Format::Parquet {
+        let Some(out_path) = options.out else {
+            return Err("--format parquet requires --out <FILE>".into());
+        };
+        let mut sink =
+            crate::parquet_out::ParquetSink::create(out_path, &db, options.only, options.show_raw)?;
+        let decode_start = Instant::now();
+        let counters = decode_stream_to_sink(&decoder, source, &mut sink, options)?;
+        let stats = sink.finish()?;
+        let decode_elapsed = decode_start.elapsed();
+
+        if !options.no_summary {
+            let mut stderr = std::io::stderr().lock();
+            writeln!(
+                stderr,
+                "wrote {} row(s) across {} column(s) ({} row group(s)) to {}",
+                stats.rows,
+                stats.columns,
+                stats.row_groups,
+                out_path.display()
+            )?;
+            print_summary(
+                &mut stderr,
+                &Summary {
+                    total: counters.total,
+                    decoded: counters.decoded,
+                    unrecognised: counters.unrecognised,
+                    failed: counters.failed,
+                    trailing: counters.trailing,
+                    load_elapsed,
+                    decode_elapsed,
+                },
+            )?;
+            stderr.flush()?;
+        }
+
+        if counters.failed > 0 {
+            return Err(format!("{} packet(s) failed to decode", counters.failed).into());
+        }
+        return Ok(());
+    }
+
+    let writing_to_file = options.out.is_some_and(|path| path.as_os_str() != "-");
+    let mut out: std::io::BufWriter<Box<dyn Write>> = match options.out {
+        Some(path) if path.as_os_str() != "-" => {
+            let file = std::fs::File::create(path)?;
+            std::io::BufWriter::new(Box::new(file))
+        }
+        _ => std::io::BufWriter::new(Box::new(std::io::stdout())),
+    };
 
     let decode_start = Instant::now();
     let counters = decode_stream(&decoder, source, &mut out, options)?;
     let decode_elapsed = decode_start.elapsed();
 
     if !options.no_summary {
-        print_summary(
-            &mut out,
-            &Summary {
-                total: counters.total,
-                decoded: counters.decoded,
-                unrecognised: counters.unrecognised,
-                failed: counters.failed,
-                trailing: counters.trailing,
-                load_elapsed,
-                decode_elapsed,
-            },
-        )?;
+        let summary = Summary {
+            total: counters.total,
+            decoded: counters.decoded,
+            unrecognised: counters.unrecognised,
+            failed: counters.failed,
+            trailing: counters.trailing,
+            load_elapsed,
+            decode_elapsed,
+        };
+        if writing_to_file {
+            let mut stderr = std::io::stderr().lock();
+            print_summary(&mut stderr, &summary)?;
+            stderr.flush()?;
+        } else {
+            print_summary(&mut out, &summary)?;
+        }
     }
     out.flush()?;
 
@@ -178,33 +250,159 @@ pub fn run(options: &Options<'_>) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+trait PacketSink {
+    fn write_header(&mut self, options: &Options<'_>) -> Result<(), Box<dyn std::error::Error>>;
+    fn on_packet(
+        &mut self,
+        index: usize,
+        packet: &xtce_decode::DecodedPacket<'_, '_>,
+        options: &Options<'_>,
+    ) -> Result<(), Box<dyn std::error::Error>>;
+    fn on_unrecognised(
+        &mut self,
+        index: usize,
+        container: &str,
+        options: &Options<'_>,
+    ) -> Result<(), Box<dyn std::error::Error>>;
+    fn on_error(
+        &mut self,
+        index: usize,
+        error: &DecodeError,
+        options: &Options<'_>,
+    ) -> Result<(), Box<dyn std::error::Error>>;
+}
+
+struct TextSink<'a, W: Write>(&'a mut W);
+
+impl<W: Write> PacketSink for TextSink<'_, W> {
+    fn write_header(&mut self, options: &Options<'_>) -> Result<(), Box<dyn std::error::Error>> {
+        if options.format == Format::Csv {
+            if options.show_raw {
+                writeln!(self.0, "packet,container,parameter,eng,raw")?;
+            } else {
+                writeln!(self.0, "packet,container,parameter,eng")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn on_packet(
+        &mut self,
+        index: usize,
+        packet: &xtce_decode::DecodedPacket<'_, '_>,
+        options: &Options<'_>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        match options.format {
+            Format::Table => write_table(self.0, index, packet, options)?,
+            Format::Jsonl => write_jsonl(self.0, index, packet, options)?,
+            Format::Csv => write_csv(self.0, index, packet, options)?,
+            Format::Parquet | Format::Quiet => {}
+        }
+        Ok(())
+    }
+
+    fn on_unrecognised(
+        &mut self,
+        index: usize,
+        container: &str,
+        options: &Options<'_>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if options.format == Format::Table {
+            writeln!(
+                self.0,
+                "packet {index}: not described by this definition (no inheritor of {container} matches)"
+            )?;
+        } else if options.format != Format::Quiet {
+            eprintln!(
+                "packet {index}: not described by this definition (no inheritor of {container} matches)"
+            );
+        }
+        Ok(())
+    }
+
+    fn on_error(
+        &mut self,
+        index: usize,
+        error: &DecodeError,
+        options: &Options<'_>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if options.format == Format::Table {
+            writeln!(self.0, "packet {index}: {error}")?;
+        } else {
+            eprintln!("packet {index}: {error}");
+        }
+        Ok(())
+    }
+}
+
+impl<W: Write + Send> PacketSink for crate::parquet_out::ParquetSink<W> {
+    fn write_header(&mut self, _options: &Options<'_>) -> Result<(), Box<dyn std::error::Error>> {
+        Ok(())
+    }
+
+    fn on_packet(
+        &mut self,
+        index: usize,
+        packet: &xtce_decode::DecodedPacket<'_, '_>,
+        _options: &Options<'_>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let idx = u64::try_from(index).unwrap_or(u64::MAX);
+        self.push_packet(idx, packet)
+    }
+
+    fn on_unrecognised(
+        &mut self,
+        index: usize,
+        container: &str,
+        _options: &Options<'_>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        eprintln!(
+            "packet {index}: not described by this definition (no inheritor of {container} matches)"
+        );
+        Ok(())
+    }
+
+    fn on_error(
+        &mut self,
+        index: usize,
+        error: &DecodeError,
+        _options: &Options<'_>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        eprintln!("packet {index}: {error}");
+        Ok(())
+    }
+}
+
 fn decode_stream<R: Read, W: Write>(
     decoder: &Decoder<'_>,
     source: R,
     out: &mut W,
     options: &Options<'_>,
 ) -> Result<DecodeCounters, Box<dyn std::error::Error>> {
-    validate_tm_options(options)?;
+    let mut sink = TextSink(out);
+    decode_stream_to_sink(decoder, source, &mut sink, options)
+}
 
-    if options.format == Format::Csv {
-        if options.show_raw {
-            writeln!(out, "packet,container,parameter,eng,raw")?;
-        } else {
-            writeln!(out, "packet,container,parameter,eng")?;
-        }
-    }
+fn decode_stream_to_sink<R: Read, S: PacketSink>(
+    decoder: &Decoder<'_>,
+    source: R,
+    sink: &mut S,
+    options: &Options<'_>,
+) -> Result<DecodeCounters, Box<dyn std::error::Error>> {
+    validate_tm_options(options)?;
+    sink.write_header(options)?;
 
     if let Some(frame_len) = options.tm_frame_len {
-        decode_tm_frames(decoder, source, out, options, frame_len)
+        decode_tm_frames(decoder, source, sink, options, frame_len)
     } else {
-        decode_raw_packets(decoder, source, out, options)
+        decode_raw_packets(decoder, source, sink, options)
     }
 }
 
-fn decode_raw_packets<R: Read, W: Write>(
+fn decode_raw_packets<R: Read, S: PacketSink>(
     decoder: &Decoder<'_>,
     source: R,
-    out: &mut W,
+    sink: &mut S,
     options: &Options<'_>,
 ) -> Result<DecodeCounters, Box<dyn std::error::Error>> {
     let mut reader = PacketReader::new(source, options.skip_header_bytes);
@@ -213,15 +411,15 @@ fn decode_raw_packets<R: Read, W: Write>(
         if options.limit.is_some_and(|limit| counters.total >= limit) {
             break;
         }
-        process_packet(decoder, framed.bytes(), out, options, &mut counters)?;
+        process_packet(decoder, framed.bytes(), sink, options, &mut counters)?;
     }
     Ok(counters)
 }
 
-fn decode_tm_frames<R: Read, W: Write>(
+fn decode_tm_frames<R: Read, S: PacketSink>(
     decoder: &Decoder<'_>,
     mut source: R,
-    out: &mut W,
+    sink: &mut S,
     options: &Options<'_>,
     frame_len: usize,
 ) -> Result<DecodeCounters, Box<dyn std::error::Error>> {
@@ -232,7 +430,7 @@ fn decode_tm_frames<R: Read, W: Write>(
     });
     let mut frame_buf = vec![0u8; frame_len];
     let mut counters = DecodeCounters::default();
-    let mut io_error: Option<std::io::Error> = None;
+    let mut sink_error: Option<Box<dyn std::error::Error>> = None;
 
     loop {
         if options.limit.is_some_and(|limit| counters.total >= limit) {
@@ -242,15 +440,15 @@ fn decode_tm_frames<R: Read, W: Write>(
             break;
         }
         reassembler.push_frame_with(&frame_buf, |packet_bytes| {
-            if io_error.is_some() || options.limit.is_some_and(|limit| counters.total >= limit) {
+            if sink_error.is_some() || options.limit.is_some_and(|limit| counters.total >= limit) {
                 return;
             }
-            if let Err(err) = process_packet(decoder, packet_bytes, out, options, &mut counters) {
-                io_error = Some(err);
+            if let Err(err) = process_packet(decoder, packet_bytes, sink, options, &mut counters) {
+                sink_error = Some(err);
             }
         })?;
-        if let Some(err) = io_error {
-            return Err(err.into());
+        if let Some(err) = sink_error {
+            return Err(err);
         }
     }
     Ok(counters)
@@ -294,13 +492,13 @@ fn read_next_tm_frame<R: Read>(
     Ok(true)
 }
 
-fn process_packet(
+fn process_packet<S: PacketSink>(
     decoder: &Decoder<'_>,
     bytes: &[u8],
-    out: &mut impl Write,
+    sink: &mut S,
     options: &Options<'_>,
     counters: &mut DecodeCounters,
-) -> std::io::Result<()> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let index = counters.total;
     counters.total += 1;
 
@@ -310,40 +508,22 @@ fn process_packet(
             if packet.trailing_bits() != 0 {
                 counters.trailing += 1;
             }
-            match options.format {
-                Format::Table => write_table(out, index, &packet, options)?,
-                Format::Jsonl => write_jsonl(out, index, &packet, options)?,
-                Format::Csv => write_csv(out, index, &packet, options)?,
-                Format::Quiet => {}
-            }
+            sink.on_packet(index, &packet, options)?;
         }
         Err(DecodeError::UnrecognizedPacket { container, .. }) => {
             counters.unrecognised += 1;
-            if options.format == Format::Table {
-                writeln!(
-                    out,
-                    "packet {index}: not described by this definition (no inheritor of {container} matches)"
-                )?;
-            } else if options.format != Format::Quiet {
-                eprintln!(
-                    "packet {index}: not described by this definition (no inheritor of {container} matches)"
-                );
-            }
+            sink.on_unrecognised(index, &container, options)?;
         }
         Err(error) => {
             counters.failed += 1;
-            if options.format == Format::Table {
-                writeln!(out, "packet {index}: {error}")?;
-            } else {
-                eprintln!("packet {index}: {error}");
-            }
+            sink.on_error(index, &error, options)?;
         }
     }
     Ok(())
 }
 
 /// Whether `--param` asked for this parameter. No `--param` at all means all of them.
-fn wanted(only: &[String], name: &str) -> bool {
+pub(crate) fn wanted(only: &[String], name: &str) -> bool {
     only.is_empty() || only.iter().any(|pattern| glob_matches(pattern, name))
 }
 
@@ -931,6 +1111,7 @@ mod tests {
             limit: None,
             only: &[],
             format: super::Format::Csv,
+            out: None,
             show_raw: false,
             no_summary: false,
             tm_frame_len: None,
@@ -980,6 +1161,7 @@ mod tests {
             limit: None,
             only: &[],
             format: super::Format::Quiet,
+            out: None,
             show_raw: false,
             no_summary: true,
             tm_frame_len: None,
@@ -993,6 +1175,34 @@ mod tests {
             err.to_string(),
             "cannot read both definition and packets from standard input"
         );
+    }
+
+    #[test]
+    fn parquet_format_requires_file_output_path() {
+        let missing_out = super::Options {
+            definition: std::path::Path::new("dummy.xml"),
+            packets: std::path::Path::new("dummy.bin"),
+            root: None,
+            skip_header_bytes: 0,
+            limit: None,
+            only: &[],
+            format: super::Format::Parquet,
+            out: None,
+            show_raw: false,
+            no_summary: true,
+            tm_frame_len: None,
+            tm_fecf: false,
+            tm_vcid: None,
+        };
+        let err = super::run(&missing_out).expect_err("parquet without --out must fail");
+        assert!(err.to_string().contains("--out"), "{err}");
+
+        let stdout_out = super::Options {
+            out: Some(std::path::Path::new("-")),
+            ..missing_out
+        };
+        let err = super::run(&stdout_out).expect_err("parquet with --out - must fail");
+        assert!(err.to_string().contains("--out"), "{err}");
     }
 
     #[test]
@@ -1084,6 +1294,7 @@ mod tests {
             limit: None,
             only: &[],
             format: super::Format::Jsonl,
+            out: None,
             show_raw: false,
             no_summary: true,
             tm_frame_len: Some(16),
@@ -1118,6 +1329,7 @@ mod tests {
             limit: None,
             only: &[],
             format: super::Format::Quiet,
+            out: None,
             show_raw: false,
             no_summary: true,
             tm_frame_len: None,
