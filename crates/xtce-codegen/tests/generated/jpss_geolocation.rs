@@ -116,6 +116,47 @@ impl core::fmt::Display for DecodeError {
     }
 }
 impl core::error::Error for DecodeError {}
+/// Why a packet could not be encoded.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EncodeError {
+    /// The caller's buffer is shorter than the container's encoded byte length.
+    BufferTooShort {
+        /// Bytes the container needs.
+        needed: usize,
+        /// Bytes the buffer has.
+        got: usize,
+    },
+    /// A field's value does not fit in its declared bit width or byte span.
+    ValueOutOfRange {
+        /// The parameter being encoded.
+        field: &'static str,
+    },
+    /// The container has a data-dependent layout and cannot be statically encoded.
+    DynamicContainer {
+        /// The container being encoded.
+        container: &'static str,
+    },
+}
+impl core::fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::BufferTooShort { needed, got } => {
+                write!(f, "buffer has {got} byte(s), container needs {needed}")
+            }
+            Self::ValueOutOfRange { field } => {
+                write!(f, "{field}: value is out of range for its declared width")
+            }
+            Self::DynamicContainer { container } => {
+                write!(
+                    f,
+                    "{container}: container has a dynamic layout and cannot be statically \
+                         encoded"
+                )
+            }
+        }
+    }
+}
+impl core::error::Error for EncodeError {}
 /// A decoded value, in the same shape the interpreted decoder produces.
 ///
 /// Text and binary values borrow from the packet, so nothing is copied out of it.
@@ -201,6 +242,8 @@ impl JpssAttEphem {
     pub const BIT_LENGTH: usize = 568;
     /// Bytes a packet must have for this container to decode.
     pub const BYTE_LENGTH: usize = 71;
+    /// Encoded byte length of this container.
+    pub const BYTE_LEN: usize = 71;
     /// Parameter names, in decode order.
     pub const FIELDS: [&'static str; 27] = [
         "VERSION",
@@ -339,6 +382,51 @@ impl JpssAttEphem {
             ),
         })
     }
+    /// Encodes this container into `buf`, returning the number of bytes written.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError::BufferTooShort`] if `buf` has fewer than
+    /// [`Self::BYTE_LEN`] bytes, or [`EncodeError::ValueOutOfRange`] if any field's
+    /// raw value does not fit its declared width.
+    #[inline]
+    pub fn encode(&self, buf: &mut [u8]) -> Result<usize, EncodeError> {
+        let Some(out) = buf.get_mut(..Self::BYTE_LEN) else {
+            return Err(EncodeError::BufferTooShort {
+                needed: Self::BYTE_LEN,
+                got: buf.len(),
+            });
+        };
+        out.fill(0);
+        write_unsigned_be(out, 0, 3, self.version, "VERSION")?;
+        write_unsigned_be(out, 3, 1, self.type_, "TYPE")?;
+        write_unsigned_be(out, 4, 1, self.sec_hdr_flg, "SEC_HDR_FLG")?;
+        write_unsigned_be(out, 5, 11, self.pkt_apid, "PKT_APID")?;
+        write_unsigned_be(out, 16, 2, self.seq_flgs, "SEQ_FLGS")?;
+        write_unsigned_be(out, 18, 14, self.src_seq_ctr, "SRC_SEQ_CTR")?;
+        write_unsigned_be(out, 32, 16, self.pkt_len, "PKT_LEN")?;
+        write_unsigned_be(out, 48, 16, self.doy, "DOY")?;
+        write_unsigned_be(out, 64, 32, self.msec, "MSEC")?;
+        write_unsigned_be(out, 96, 16, self.usec, "USEC")?;
+        write_unsigned_be(out, 112, 8, self.adaescid, "ADAESCID")?;
+        write_unsigned_be(out, 120, 16, self.adaet1day, "ADAET1DAY")?;
+        write_unsigned_be(out, 136, 32, self.adaet1ms, "ADAET1MS")?;
+        write_unsigned_be(out, 168, 16, self.adaet1us, "ADAET1US")?;
+        write_bits_be(out, 184, 32, u64::from((self.adgpsposx as f32).to_bits()));
+        write_bits_be(out, 216, 32, u64::from((self.adgpsposy as f32).to_bits()));
+        write_bits_be(out, 248, 32, u64::from((self.adgpsposz as f32).to_bits()));
+        write_bits_be(out, 280, 32, u64::from((self.adgpsvelx as f32).to_bits()));
+        write_bits_be(out, 312, 32, u64::from((self.adgpsvely as f32).to_bits()));
+        write_bits_be(out, 344, 32, u64::from((self.adgpsvelz as f32).to_bits()));
+        write_unsigned_be(out, 376, 16, self.adaet2day, "ADAET2DAY")?;
+        write_unsigned_be(out, 392, 32, self.adaet2ms, "ADAET2MS")?;
+        write_unsigned_be(out, 424, 16, self.adaet2us, "ADAET2US")?;
+        write_bits_be(out, 440, 32, u64::from((self.adcfaq1 as f32).to_bits()));
+        write_bits_be(out, 472, 32, u64::from((self.adcfaq2 as f32).to_bits()));
+        write_bits_be(out, 504, 32, u64::from((self.adcfaq3 as f32).to_bits()));
+        write_bits_be(out, 536, 32, u64::from((self.adcfaq4 as f32).to_bits()));
+        Ok(Self::BYTE_LEN)
+    }
     /// Calls `visit(name, raw, engineering)` for every field, in decode order.
     ///
     /// The values borrow for as long as `self` does, so a caller may collect them
@@ -448,6 +536,28 @@ impl Packet {
             Self::JpssAttEphem(packet) => packet.for_each_value(visit),
         }
     }
+    /// Returns the encoded byte length of this packet when its container has a fixed
+    /// layout, or `None` if the container has a data-dependent width.
+    #[inline]
+    pub fn encoded_len(&self) -> Option<usize> {
+        match self {
+            Self::JpssAttEphem(_) => Some(JpssAttEphem::BYTE_LEN),
+        }
+    }
+    /// Encodes this packet into `buf`, returning the number of bytes written.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError::BufferTooShort`] if `buf` is smaller than the container's
+    /// encoded byte length, [`EncodeError::ValueOutOfRange`] if a field value does not
+    /// fit its declared width, or [`EncodeError::DynamicContainer`] if the matched
+    /// container has a data-dependent width.
+    #[inline]
+    pub fn encode(&self, buf: &mut [u8]) -> Result<usize, EncodeError> {
+        match self {
+            Self::JpssAttEphem(packet) => packet.encode(buf),
+        }
+    }
 }
 /// Decodes one packet, starting from `CCSDSPacket`.
 ///
@@ -520,4 +630,56 @@ pub fn decode(data: &[u8]) -> Result<Packet, DecodeError> {
             }
         }
     }
+}
+/// Writes the low `width` bits of `value` big-endian at `bit_offset` in `buf`.
+///
+/// Assumes the target bit range in `buf` has been zero-initialised and `value` has
+/// no bits set above `width`.
+#[inline]
+fn write_bits_be(buf: &mut [u8], bit_offset: usize, width: u32, value: u64) {
+    if width == 0 {
+        return;
+    }
+    let first = bit_offset / 8;
+    let bit_in_byte = (bit_offset % 8) as u32;
+    let total = bit_in_byte + width;
+    let span = (total as usize).div_ceil(8);
+    let shift = (span as u32) * 8 - total;
+    if span <= 8 {
+        let bytes = (value << shift).to_be_bytes();
+        let src_start = 8 - span;
+        let mut i = 0;
+        while i < span {
+            if let Some(slot) = buf.get_mut(first + i) {
+                *slot |= bytes[src_start + i];
+            }
+            i += 1;
+        }
+    } else {
+        let bytes = (u128::from(value) << shift).to_be_bytes();
+        let src_start = 16 - span;
+        let mut i = 0;
+        while i < span {
+            if let Some(slot) = buf.get_mut(first + i) {
+                *slot |= bytes[src_start + i];
+            }
+            i += 1;
+        }
+    }
+}
+#[inline]
+fn write_unsigned_be(
+    buf: &mut [u8],
+    bit_offset: usize,
+    width: u32,
+    value: u64,
+    field: &'static str,
+) -> Result<(), EncodeError> {
+    if width < 64 && value > ((1u64 << width) - 1) {
+        return Err(EncodeError::ValueOutOfRange {
+            field,
+        });
+    }
+    write_bits_be(buf, bit_offset, width, value);
+    Ok(())
 }

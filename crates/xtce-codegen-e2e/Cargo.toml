@@ -16,3 +16,4 @@ xtce-codegen.workspace = true
 [dev-dependencies]
 xtce-model.workspace = true
 xtce-decode.workspace = true
+xtce-pus.workspace = true

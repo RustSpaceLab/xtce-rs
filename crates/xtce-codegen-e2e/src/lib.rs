@@ -113,3 +113,15 @@ pub mod aggregates {
 pub mod commands {
     include!(concat!(env!("OUT_DIR"), "/commands.rs"));
 }
+
+/// NASA JPSS-1 geolocation telemetry: 27 fields including IEEE-754 floats.
+#[allow(dead_code, clippy::all, clippy::pedantic)]
+pub mod jpss {
+    include!(concat!(env!("OUT_DIR"), "/jpss.rs"));
+}
+
+/// ECSS-E-ST-70-41C (PUS-C) telemetry frames matching `xtce-pus`.
+#[allow(dead_code, clippy::all, clippy::pedantic)]
+pub mod ecss_pus {
+    include!(concat!(env!("OUT_DIR"), "/ecss_pus.rs"));
+}
