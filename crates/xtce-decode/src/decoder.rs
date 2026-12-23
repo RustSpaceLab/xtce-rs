@@ -5,7 +5,8 @@ use std::borrow::Cow;
 use xtce_model::{
     BooleanExpr, Calibrator, CompareOp, Comparison, ComparisonValue, Condition, ContainerId,
     DataEncoding, DiscreteLookup, EntryKind, FloatCoding, IntegerCoding, LocationReference,
-    MatchCriteria, Operand, ParamId, ParameterType, SizeSpec, StringDelimiter, TypeKind, XtceDb,
+    MatchCriteria, Operand, ParamId, ParameterType, RepeatCount, SizeSpec, StringDelimiter,
+    TypeKind, XtceDb,
 };
 
 use crate::bits::{
@@ -23,6 +24,10 @@ use crate::value::{DecodedPacket, EngValue, ParameterValue, RawValue};
 /// can also reference a container, and nothing in XTCE forbids that reference from coming
 /// back around. Bounding the depth turns what would be a stack overflow into an error.
 const MAX_CONTAINER_DEPTH: usize = 64;
+
+/// Maximum dynamic `<RepeatEntry>` iterations allowed for a single entry, preventing a
+/// malformed packet from triggering an unbounded CPU loop.
+const MAX_DYNAMIC_REPEAT: usize = 65_536;
 
 /// Decodes packets against one XTCE database, starting from one root container.
 ///
@@ -219,7 +224,22 @@ impl<'db> Decoder<'db> {
         }
 
         let container_start = cursor.position();
+        let container_label = self.db.container(id).map_or("?", |c| self.db.name(c.name));
         for entry in self.db.container_entries(id) {
+            let include_criteria = self.db.entry_include_conditions(entry);
+            if !include_criteria.is_empty() {
+                let mut included = true;
+                for criterion in include_criteria {
+                    if !self.evaluate(criterion, packet, None, container_label)? {
+                        included = false;
+                        break;
+                    }
+                }
+                if !included {
+                    continue;
+                }
+            }
+
             if let Some(location) = entry.location {
                 let base = match location.reference {
                     LocationReference::PreviousEntry => cursor.position(),
@@ -239,7 +259,9 @@ impl<'db> Decoder<'db> {
                 cursor.seek(usize::try_from(target).unwrap_or(0));
             }
 
-            for _ in 0..entry.repeat.unwrap_or(1) {
+            let repeat_count = self.resolve_repeat_count(entry.repeat, packet)?;
+
+            for _ in 0..repeat_count {
                 match entry.kind {
                     EntryKind::Parameter(parameter) => {
                         self.decode_parameter(parameter, cursor, packet)?;
@@ -273,6 +295,53 @@ impl<'db> Decoder<'db> {
             }
         }
         Ok(())
+    }
+
+    fn resolve_repeat_count(
+        &self,
+        repeat: Option<RepeatCount>,
+        packet: &DecodedPacket<'db, '_>,
+    ) -> Result<usize, DecodeError> {
+        match repeat {
+            None => Ok(1),
+            Some(RepeatCount::Fixed(n)) => Ok(n as usize),
+            Some(RepeatCount::Dynamic {
+                parameter,
+                use_calibrated,
+                adjustment,
+            }) => {
+                let Some(decoded) = packet.get(parameter) else {
+                    return Err(DecodeError::ParameterNotYetDecoded {
+                        context: "RepeatEntry",
+                        parameter: self.parameter_name(parameter),
+                    });
+                };
+                let base = if use_calibrated {
+                    decoded.eng.as_f64().or_else(|| decoded.raw.as_f64())
+                } else {
+                    decoded.raw.as_f64()
+                };
+                let Some(val) = base else {
+                    return Err(DecodeError::Unsupported {
+                        element: "RepeatEntry".to_owned(),
+                        context: format!(
+                            "dynamic count parameter {} is not numeric",
+                            self.parameter_name(parameter)
+                        ),
+                    });
+                };
+                let adjusted = adjustment.map_or(val, |adj| adj.apply(val));
+                if !adjusted.is_finite() || adjusted < 0.0 || adjusted > MAX_DYNAMIC_REPEAT as f64 {
+                    return Err(DecodeError::Unsupported {
+                        element: "RepeatEntry".to_owned(),
+                        context: format!(
+                            "dynamic count {adjusted} exceeds valid bounds 0..={MAX_DYNAMIC_REPEAT}"
+                        ),
+                    });
+                }
+                Ok(adjusted.round() as usize)
+            }
+        }
     }
 
     fn decode_parameter<'p>(
@@ -935,7 +1004,10 @@ fn own_entries(db: &XtceDb, id: ContainerId, depth: usize, memo: &mut Vec<Option
         .container_entries(id)
         .iter()
         .map(|entry| {
-            let repeat = entry.repeat.unwrap_or(1) as usize;
+            let repeat = match entry.repeat {
+                None | Some(RepeatCount::Dynamic { .. }) => 1,
+                Some(RepeatCount::Fixed(n)) => n as usize,
+            };
             match entry.kind {
                 EntryKind::Container(child) => own_entries(db, child, depth + 1, memo) * repeat,
                 _ => repeat,
@@ -1361,5 +1433,95 @@ mod tests {
         assert!(CompareOp::LessOrEqual.matches(Equal));
         assert!(CompareOp::GreaterOrEqual.matches(Equal));
         assert!(!CompareOp::Greater.matches(Equal));
+    }
+
+    #[test]
+    fn decodes_include_condition_dynamic_repeat_and_math_operation_calibrator() {
+        let xml = r#"<SpaceSystem xmlns="http://www.omg.org/spec/XTCE/20180204" name="Sat">
+          <TelemetryMetaData>
+            <ParameterTypeSet>
+              <IntegerParameterType name="U8">
+                <IntegerDataEncoding sizeInBits="8" encoding="unsigned"/>
+              </IntegerParameterType>
+              <IntegerParameterType name="TempAdc">
+                <IntegerDataEncoding sizeInBits="16" encoding="unsigned">
+                  <DefaultCalibrator>
+                    <MathOperationCalibrator>
+                      <ThisParameterOperand/>
+                      <ValueOperand>100.0</ValueOperand>
+                      <Operator>/</Operator>
+                      <Operator>sqrt</Operator>
+                      <ValueOperand>10.0</ValueOperand>
+                      <Operator>*</Operator>
+                      <ValueOperand>273.15</ValueOperand>
+                      <Operator>-</Operator>
+                    </MathOperationCalibrator>
+                  </DefaultCalibrator>
+                </IntegerDataEncoding>
+              </IntegerParameterType>
+            </ParameterTypeSet>
+            <ParameterSet>
+              <Parameter name="HAS_OPT" parameterTypeRef="U8"/>
+              <Parameter name="OPT_VAL" parameterTypeRef="U8"/>
+              <Parameter name="COUNT" parameterTypeRef="U8"/>
+              <Parameter name="SAMPLE" parameterTypeRef="U8"/>
+              <Parameter name="TEMP" parameterTypeRef="TempAdc"/>
+            </ParameterSet>
+            <ContainerSet>
+              <SequenceContainer name="Frame">
+                <EntryList>
+                  <ParameterRefEntry parameterRef="HAS_OPT"/>
+                  <ParameterRefEntry parameterRef="OPT_VAL">
+                    <IncludeCondition>
+                      <Comparison parameterRef="HAS_OPT" value="1"/>
+                    </IncludeCondition>
+                  </ParameterRefEntry>
+                  <ParameterRefEntry parameterRef="COUNT"/>
+                  <ParameterRefEntry parameterRef="SAMPLE">
+                    <RepeatEntry>
+                      <Count>
+                        <DynamicValue>
+                          <ParameterInstanceRef parameterRef="COUNT"/>
+                        </DynamicValue>
+                      </Count>
+                    </RepeatEntry>
+                  </ParameterRefEntry>
+                  <ParameterRefEntry parameterRef="TEMP"/>
+                </EntryList>
+              </SequenceContainer>
+            </ContainerSet>
+          </TelemetryMetaData>
+        </SpaceSystem>"#;
+
+        let db = XtceDb::from_xml(xml).expect("loads xml");
+        assert!(db.unsupported().is_empty(), "{:?}", db.unsupported());
+        let decoder = super::Decoder::new(&db).expect("decoder");
+
+        // Case 1: HAS_OPT=0 (skip OPT_VAL), COUNT=2 (two SAMPLE bytes: 11, 22), TEMP raw=90000? use 900 (900/100=9, sqrt=3, *10=30, -273.15=-243.15)
+        let pkt1_bytes: [u8; 6] = [0, 2, 11, 22, 0x03, 0x84]; // 0x0384 = 900
+        let pkt1 = decoder.decode(&pkt1_bytes).expect("decodes pkt1");
+        assert!(pkt1.get_by_name("OPT_VAL").is_none());
+        assert_eq!(
+            pkt1.get_by_name("SAMPLE").expect("SAMPLE").raw,
+            RawValue::Unsigned(22)
+        );
+        let temp1 = pkt1
+            .get_by_name("TEMP")
+            .expect("TEMP")
+            .eng
+            .as_f64()
+            .expect("f64");
+        assert!((temp1 - (-243.15)).abs() < 1e-9);
+        assert_eq!(pkt1.trailing_bits(), 0);
+
+        // Case 2: HAS_OPT=1 (OPT_VAL=77), COUNT=0 (zero SAMPLE bytes), TEMP raw=900
+        let pkt2_bytes: [u8; 5] = [1, 77, 0, 0x03, 0x84];
+        let pkt2 = decoder.decode(&pkt2_bytes).expect("decodes pkt2");
+        assert_eq!(
+            pkt2.get_by_name("OPT_VAL").expect("OPT_VAL").raw,
+            RawValue::Unsigned(77)
+        );
+        assert!(pkt2.get_by_name("SAMPLE").is_none());
+        assert_eq!(pkt2.trailing_bits(), 0);
     }
 }

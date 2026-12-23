@@ -57,8 +57,29 @@ pub struct Entry {
     /// `None` means "immediately after the previous entry", which is the XTCE default and
     /// covers every entry in the bundled test data.
     pub location: Option<Location>,
-    /// Fixed repetition count, from `<RepeatEntry><Count><FixedValue>`.
-    pub repeat: Option<u32>,
+    /// Repetition count, from `<RepeatEntry><Count>` (either fixed or read from a preceding parameter).
+    pub repeat: Option<RepeatCount>,
+    /// Optional `<IncludeCondition>` criteria span into `XtceDb::include_conditions`.
+    ///
+    /// When present, the entry is only decoded (and advances the bit cursor) if every criterion
+    /// in the span evaluates to `true`.
+    pub include_condition: Option<Span>,
+}
+
+/// How many times a container [`Entry`] repeats (`<RepeatEntry><Count>`).
+#[derive(Clone, Copy, Debug)]
+pub enum RepeatCount {
+    /// `<FixedValue>`: fixed repeat count known at load time.
+    Fixed(u32),
+    /// `<DynamicValue>`: count read from a previously decoded parameter, with optional linear adjustment.
+    Dynamic {
+        /// The parameter supplying the count.
+        parameter: ParamId,
+        /// Whether to read the calibrated or raw value of `parameter`.
+        use_calibrated: bool,
+        /// Optional `<LinearAdjustment>` (`slope * x + intercept`).
+        adjustment: Option<crate::types::LinearAdjustment>,
+    },
 }
 
 /// What an entry contributes to a container.
