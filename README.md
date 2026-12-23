@@ -21,8 +21,8 @@ validated against that same implementation packet for packet.
 | [`xtce-model`](https://crates.io/crates/xtce-model) | XTCE XML → arena-backed IR, reference resolution, validation; telemetry and telecommands |
 | [`xtce-decode`](https://crates.io/crates/xtce-decode) | IR + `&[u8]` / `PacketReader` → parameter values |
 | [`xtce-codegen`](https://crates.io/crates/xtce-codegen) | IR → a bidirectional `#![no_std]` static Rust decoder (`decode`) & encoder (`encode`) with every bit offset baked in |
-| [`xtce-pus`](https://crates.io/crates/xtce-pus) | `#![no_std]` ECSS-E-ST-70-41C (PUS-C) framing, CRC-16-CCITT, and HIL OBC responder |
-| [`xtce-cli`](https://crates.io/crates/xtce-cli) | `xtce info`, `xtce decode` (`table`/`jsonl`/`csv`/`parquet` + TM Transfer Frames), `xtce codegen`, `xtce compile` (incl. `openmct`/`c-header`/`python-ctypes`), `xtce import` (OpenC3 COSMOS), `xtce wireshark`, `xtce pcap`, `xtce encode`, `xtce pus`, `xtce diff`, `xtce validate`, `xtce sim`, `xtce listen`, `xtce lsp`, `xtce bench` |
+| [`xtce-pus`](https://crates.io/crates/xtce-pus) | `#![no_std]` ECSS-E-ST-70-41C (PUS-C), CCSDS 232.0-B-4 TC Frame, 231.0-B-4 CLTU/BCH(63,56), 232.1-B-2 COP-1 CLCW, CRC-16-CCITT, and HIL OBC responder |
+| [`xtce-cli`](https://crates.io/crates/xtce-cli) | `xtce info`, `xtce decode` (`table`/`jsonl`/`csv`/`parquet` + TM/AOS Frames), `xtce codegen`, `xtce compile` (incl. `openmct`/`c-header`/`python-ctypes`), `xtce import` (COSMOS, NASA F Prime), `xtce wireshark`, `xtce pcap`, `xtce encode`, `xtce pus`, `xtce diff`, `xtce validate`, `xtce sim`, `xtce listen`, `xtce lsp`, `xtce bench` |
 | `xtce-wasm` | Client-side WebAssembly (`wasm32-unknown-unknown`) XTCE 1.2, CCSDS Space Packet & TM Transfer Frame, ECSS PUS-C, `.pcap` decoder with alarm evaluation & closed-loop HIL OBC telecommand builder |
 | `editors/vscode` | Zero-dependency VS Code extension for XTCE 1.2 XML (`xtce lsp` diagnostics, hover, definition, symbols & completion) |
 | `action.yml` | Composite GitHub Action for XTCE 1.2 validation & Markdown semantic diff tables in `$GITHUB_STEP_SUMMARY` |
@@ -93,6 +93,7 @@ $ cargo run --release -p xtce-cli -- decode \
       testdata/spp/jpss/jpss1_geolocation_xtce_v1.xml \
       testdata/spp/jpss/J01_G011_LZ_2021-04-09T00-00-00Z_V01.DAT1 --format parquet -o jpss.parquet
 $ cargo run --release -p xtce-cli -- import --from cosmos cmd_tlm.txt -o mission.xml
+$ cargo run --release -p xtce-cli -- import --from fprime deployment.json -o mission.xml
 $ cargo run --release -p xtce-cli -- compile ecss_pus.xml --target openmct -o mission_openmct.js
 $ cargo run --release -p xtce-cli -- compile ecss_pus.xml --target c-header -o mission_telemetry.h
 $ cargo run --release -p xtce-cli -- compile ecss_pus.xml --target python-ctypes -o mission_telemetry.py
