@@ -23,6 +23,7 @@ mod compile;
 mod decode;
 mod diff;
 mod encode;
+mod import;
 mod info;
 mod listen;
 mod lsp;
@@ -338,6 +339,20 @@ enum Command {
         quiet: bool,
     },
 
+    /// Import third-party telemetry definitions (e.g. OpenC3 COSMOS) into OMG XTCE 1.2 XML.
+    Import {
+        /// Source definition format.
+        #[arg(long, value_enum, default_value_t = import::SourceFormat::Cosmos)]
+        from: import::SourceFormat,
+
+        /// Source definition file. Use '-' to read from standard input.
+        input: PathBuf,
+
+        /// Write generated XTCE 1.2 XML here instead of standard output.
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+    },
+
     /// Start the XTCE 1.2 Language Server Protocol (LSP) JSON-RPC server over stdio.
     Lsp,
 }
@@ -516,6 +531,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             limit,
             quiet,
         ),
+        Command::Import { from, input, out } => import::run(&import::Options {
+            from,
+            input: &input,
+            out: out.as_deref(),
+        }),
         Command::Lsp => lsp::run_stdio(),
     }
 }
