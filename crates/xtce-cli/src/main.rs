@@ -89,6 +89,23 @@ enum Command {
         /// Suppress the final summary (load and decode timing, packet counts).
         #[arg(long)]
         no_summary: bool,
+
+        /// Read fixed-length CCSDS 132.0-B-3 TM Transfer Frames of this byte length and
+        /// reassemble the embedded Space Packets before decoding.
+        #[arg(long = "tm-frame-len", value_name = "BYTES")]
+        tm_frame_len: Option<usize>,
+
+        /// Verify trailing 2-byte FECF CRC-16-CCITT on each TM Transfer Frame.
+        #[arg(long = "tm-fecf", default_value_t = false)]
+        tm_fecf: bool,
+
+        /// Filter TM Transfer Frames to a single Virtual Channel ID (0-7).
+        #[arg(
+            long = "tm-vcid",
+            value_name = "VCID",
+            value_parser = clap::value_parser!(u8).range(0..=7)
+        )]
+        tm_vcid: Option<u8>,
     },
 
     /// Compile a definition into a static Rust decoder.
@@ -368,6 +385,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             format,
             raw,
             no_summary,
+            tm_frame_len,
+            tm_fecf,
+            tm_vcid,
         } => decode::run(&decode::Options {
             definition: &definition,
             packets: &packets,
@@ -378,6 +398,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             format,
             show_raw: raw,
             no_summary,
+            tm_frame_len,
+            tm_fecf,
+            tm_vcid,
         }),
         Command::Codegen {
             definition,
