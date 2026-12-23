@@ -32,7 +32,10 @@ use std::path::PathBuf;
 use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyString};
-use xtce_decode::{DecodeError, Decoder, EngValue, PacketIter, RawValue};
+use xtce_decode::{
+    AlarmLevel, DecodeError, Decoder, EngValue, PacketIter, RawValue, TmFrameConfig,
+    TmFrameReassembler,
+};
 use xtce_model::{ParamId, XtceDb};
 
 /// A decoded value on its way from Rust to Python.
@@ -88,6 +91,8 @@ impl Value {
 struct DecodedRow {
     container: &'static str,
     fields: Vec<(ParamId, Value)>,
+    alarms: Option<Vec<(ParamId, &'static str)>>,
+    out_of_range: Option<Vec<ParamId>>,
 }
 
 /// An XTCE telemetry definition, loaded and ready to decode against.
@@ -184,7 +189,8 @@ impl Definition {
     }
 
     /// Decodes every CCSDS packet in `data`.
-    #[pyo3(signature = (data, *, skip_header_bytes = 0, root = None, raw = false, skip_unrecognized = false))]
+    #[pyo3(signature = (data, *, skip_header_bytes = 0, root = None, raw = false, skip_unrecognized = false, include_alarms = false))]
+    #[allow(clippy::too_many_arguments)]
     fn decode_stream(
         &self,
         py: Python<'_>,
@@ -193,6 +199,7 @@ impl Definition {
         root: Option<&str>,
         raw: bool,
         skip_unrecognized: bool,
+        include_alarms: bool,
     ) -> PyResult<Vec<Py<PyDict>>> {
         let decoder = self.decoder(root)?;
 
@@ -200,7 +207,63 @@ impl Definition {
         // in here touches a Python object: values are materialised as owned Rust values and
         // converted below.
         let rows = py.detach(|| {
-            decode_rows(&decoder, data, skip_header_bytes, raw, skip_unrecognized)
+            decode_rows(
+                &decoder,
+                data,
+                skip_header_bytes,
+                raw,
+                skip_unrecognized,
+                include_alarms,
+            )
+        })?;
+
+        rows.into_iter()
+            .map(|row| self.row_to_dict(py, row))
+            .collect()
+    }
+
+    /// Reassembles fixed-length CCSDS 132.0-B-3 TM Transfer Frames and decodes every
+    /// extracted Space Packet.
+    #[pyo3(signature = (data, frame_length, *, has_fecf = false, vcid = None, root = None, raw = false, skip_unrecognized = false, include_alarms = false))]
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+    fn decode_tm_frames(
+        &self,
+        py: Python<'_>,
+        data: &[u8],
+        frame_length: usize,
+        has_fecf: bool,
+        vcid: Option<u8>,
+        root: Option<&str>,
+        raw: bool,
+        skip_unrecognized: bool,
+        include_alarms: bool,
+    ) -> PyResult<Vec<Py<PyDict>>> {
+        if frame_length == 0 {
+            return Err(PyValueError::new_err("frame_length must be greater than 0"));
+        }
+        if data.len() % frame_length != 0 {
+            return Err(PyValueError::new_err(format!(
+                "TM frame stream length ({} bytes) is not a multiple of frame_length ({frame_length})",
+                data.len()
+            )));
+        }
+
+        let decoder = self.decoder(root)?;
+        let config = TmFrameConfig {
+            frame_length,
+            has_fecf,
+            virtual_channel: vcid,
+        };
+
+        let rows = py.detach(|| {
+            decode_tm_frame_rows(
+                &decoder,
+                data,
+                config,
+                raw,
+                skip_unrecognized,
+                include_alarms,
+            )
         })?;
 
         rows.into_iter()
@@ -209,17 +272,18 @@ impl Definition {
     }
 
     /// Decodes one CCSDS packet, header included.
-    #[pyo3(signature = (data, *, root = None, raw = false))]
+    #[pyo3(signature = (data, *, root = None, raw = false, include_alarms = false))]
     fn decode(
         &self,
         py: Python<'_>,
         data: &[u8],
         root: Option<&str>,
         raw: bool,
+        include_alarms: bool,
     ) -> PyResult<Py<PyDict>> {
         let decoder = self.decoder(root)?;
         let packet = decoder.decode(data).map_err(decode_error)?;
-        let row = row_from_packet(&packet, raw);
+        let row = row_from_packet(&packet, raw, include_alarms);
         self.row_to_dict(py, row)
     }
 
@@ -282,8 +346,30 @@ impl Definition {
                 .ok_or_else(|| PyKeyError::new_err("parameter index out of range"))?;
             dict.set_item(key, value.into_py(py)?)?;
         }
-        // Recorded under a dunder key so it cannot collide with a parameter name.
+        // Recorded under dunder keys so they cannot collide with parameter names.
         dict.set_item("__container__", row.container)?;
+        if let Some(alarms) = row.alarms {
+            let alarm_dict = PyDict::new(py);
+            for (parameter, level) in alarms {
+                let key = self
+                    .names
+                    .get(parameter.index())
+                    .ok_or_else(|| PyKeyError::new_err("parameter index out of range"))?;
+                alarm_dict.set_item(key, level)?;
+            }
+            dict.set_item("__alarms__", alarm_dict)?;
+        }
+        if let Some(out_of_range) = row.out_of_range {
+            let mut names = Vec::with_capacity(out_of_range.len());
+            for parameter in out_of_range {
+                let key = self
+                    .names
+                    .get(parameter.index())
+                    .ok_or_else(|| PyKeyError::new_err("parameter index out of range"))?;
+                names.push(key.clone_ref(py));
+            }
+            dict.set_item("__out_of_range__", names)?;
+        }
         Ok(dict.unbind())
     }
 }
@@ -295,6 +381,7 @@ fn decode_rows(
     skip_header_bytes: usize,
     raw: bool,
     skip_unrecognized: bool,
+    include_alarms: bool,
 ) -> PyResult<Vec<DecodedRow>> {
     let mut rows = Vec::new();
     let mut packet = decoder.new_packet(data);
@@ -302,7 +389,7 @@ fn decode_rows(
     for framed in PacketIter::new(data, skip_header_bytes) {
         let framed = framed.map_err(|error| PyValueError::new_err(error.to_string()))?;
         match decoder.decode_into(&mut packet, framed.bytes()) {
-            Ok(()) => rows.push(row_from_packet(&packet, raw)),
+            Ok(()) => rows.push(row_from_packet(&packet, raw, include_alarms)),
             Err(DecodeError::UnrecognizedPacket { .. }) if skip_unrecognized => {}
             Err(error) => return Err(decode_error(error)),
         }
@@ -310,21 +397,77 @@ fn decode_rows(
     Ok(rows)
 }
 
-fn row_from_packet(packet: &xtce_decode::DecodedPacket<'_, '_>, raw: bool) -> DecodedRow {
+/// Reassembles CCSDS 132.0-B-3 TM Transfer Frames and decodes each extracted Space Packet.
+fn decode_tm_frame_rows(
+    decoder: &Decoder<'_>,
+    data: &[u8],
+    config: TmFrameConfig,
+    raw: bool,
+    skip_unrecognized: bool,
+    include_alarms: bool,
+) -> PyResult<Vec<DecodedRow>> {
+    let mut rows = Vec::new();
+    let mut reassembler = TmFrameReassembler::new(config);
+    let mut decode_err: Option<PyErr> = None;
+
+    for frame in data.chunks_exact(config.frame_length) {
+        reassembler
+            .push_frame_with(frame, |pkt_bytes| {
+                if decode_err.is_some() {
+                    return;
+                }
+                match decoder.decode(pkt_bytes) {
+                    Ok(packet) => rows.push(row_from_packet(&packet, raw, include_alarms)),
+                    Err(DecodeError::UnrecognizedPacket { .. }) if skip_unrecognized => {}
+                    Err(error) => decode_err = Some(decode_error(error)),
+                }
+            })
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+
+        if let Some(err) = decode_err.take() {
+            return Err(err);
+        }
+    }
+
+    Ok(rows)
+}
+
+fn row_from_packet(
+    packet: &xtce_decode::DecodedPacket<'_, '_>,
+    raw: bool,
+    include_alarms: bool,
+) -> DecodedRow {
+    let db = packet.db();
+    let mut alarms = include_alarms.then(Vec::new);
+    let mut out_of_range = include_alarms.then(Vec::new);
+    let mut fields = Vec::with_capacity(packet.values().len());
+
+    for value in packet.values() {
+        let converted = if raw {
+            Value::from_raw(&value.raw)
+        } else {
+            Value::from_eng(&value.eng)
+        };
+        fields.push((value.parameter, converted));
+
+        if let Some(alarm_list) = alarms.as_mut() {
+            let level = value.alarm_level(db);
+            if level != AlarmLevel::Normal {
+                alarm_list.push((value.parameter, level.label()));
+            }
+        }
+        if let Some(oor_list) = out_of_range.as_mut() {
+            if !value.is_within_valid_range(db) {
+                oor_list.push(value.parameter);
+            }
+        }
+    }
+
     DecodedRow {
         container: container_name_from(packet),
-        fields: packet
-            .values()
-            .iter()
-            .map(|value| {
-                let converted = if raw {
-                    Value::from_raw(&value.raw)
-                } else {
-                    Value::from_eng(&value.eng)
-                };
-                (value.parameter, converted)
-            })
-            .collect(),
+        fields,
+        alarms,
+        out_of_range,
     }
 }
 
