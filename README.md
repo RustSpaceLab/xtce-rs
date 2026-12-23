@@ -22,8 +22,10 @@ validated against that same implementation packet for packet.
 | [`xtce-decode`](https://crates.io/crates/xtce-decode) | IR + `&[u8]` / `PacketReader` → parameter values |
 | [`xtce-codegen`](https://crates.io/crates/xtce-codegen) | IR → a static Rust decoder with every offset baked in |
 | [`xtce-pus`](https://crates.io/crates/xtce-pus) | `#![no_std]` ECSS-E-ST-70-41C (PUS-C) framing, CRC-16-CCITT, and HIL OBC responder |
-| [`xtce-cli`](https://crates.io/crates/xtce-cli) | `xtce info`, `xtce decode`, `xtce codegen`, `xtce compile`, `xtce wireshark`, `xtce pcap`, `xtce encode`, `xtce pus`, `xtce diff`, `xtce validate`, `xtce sim`, `xtce lsp`, `xtce bench` |
+| [`xtce-cli`](https://crates.io/crates/xtce-cli) | `xtce info`, `xtce decode`, `xtce codegen`, `xtce compile`, `xtce wireshark`, `xtce pcap`, `xtce encode`, `xtce pus`, `xtce diff`, `xtce validate`, `xtce sim`, `xtce listen`, `xtce lsp`, `xtce bench` |
 | `xtce-wasm` | Client-side WebAssembly (`wasm32-unknown-unknown`) XTCE 1.2, CCSDS, ECSS PUS-C, `.pcap` decoder & closed-loop HIL OBC telecommand builder |
+| `editors/vscode` | Zero-dependency VS Code extension for XTCE 1.2 XML (`xtce lsp` diagnostics, hover, definition, symbols & completion) |
+| `action.yml` | Composite GitHub Action for XTCE 1.2 validation & Markdown semantic diff tables in `$GITHUB_STEP_SUMMARY` |
 | `xtce-py` | Python bindings (PyO3), built by `maturin` |
 | `xtask` | differential test harness against the Python reference |
 

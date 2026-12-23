@@ -65,8 +65,11 @@ $ xtce compile ecss_pus.xml --target dashboard     -o telemetry_studio.json
 $ xtce compile ecss_pus.xml --target c-header      -o mission_telemetry.h
 $ xtce compile ecss_pus.xml --target python-ctypes -o mission_telemetry.py
 
-# 11. Run the XTCE 1.2 Language Server Protocol (LSP) JSON-RPC server over stdio
+# 11. Run the XTCE 1.2 Language Server Protocol (LSP) JSON-RPC server over stdio (hover, definition, diagnostics, completion)
 $ xtce lsp
+
+# 12. Live UDP -> XTCE -> WebSocket (RFC 6455) / JSONL telemetry bridge for FlatSat & OpenMCT
+$ xtce listen ecss_pus.xml --udp 127.0.0.1:5006 --ws 127.0.0.1:8080
 ```
 
 Part of [RustSpaceLab/xtce-rs](https://github.com/RustSpaceLab/xtce-rs).
