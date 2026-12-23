@@ -56,7 +56,7 @@ $ xtce sim --scenario voltage-drop --packets 20 --seed 42 -o fault_pass.bin
 $ xtce sim --scenario overheat --packets 20 --seed 42 --pcap -o overheat_pass.pcap
 $ xtce sim --scenario attitude-loss --packets 20 --seed 42 -o adcs_tumble.bin
 
-# 10. Multi-target XTCE mission compiler (rust-ground, wireshark, json-schema, docs, dashboard, c-header, python-ctypes)
+# 10. Multi-target XTCE mission compiler (rust-ground, wireshark, json-schema, docs, dashboard, c-header, python-ctypes, openmct)
 $ xtce compile ecss_pus.xml --target rust-ground   -o decoder.rs
 $ xtce compile ecss_pus.xml --target wireshark     -o mission.lua
 $ xtce compile ecss_pus.xml --target json-schema   -o mission.schema.json
@@ -64,6 +64,7 @@ $ xtce compile ecss_pus.xml --target docs          -o MISSION_DICTIONARY.md
 $ xtce compile ecss_pus.xml --target dashboard     -o telemetry_studio.json
 $ xtce compile ecss_pus.xml --target c-header      -o mission_telemetry.h
 $ xtce compile ecss_pus.xml --target python-ctypes -o mission_telemetry.py
+$ xtce compile ecss_pus.xml --target openmct       -o mission_openmct.js
 
 # 11. Run the XTCE 1.2 Language Server Protocol (LSP) JSON-RPC server over stdio (hover, definition, diagnostics, completion)
 $ xtce lsp
