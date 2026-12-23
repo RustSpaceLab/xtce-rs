@@ -71,6 +71,9 @@ $ xtce lsp
 
 # 12. Live UDP -> XTCE -> WebSocket (RFC 6455) / JSONL telemetry bridge for FlatSat & OpenMCT
 $ xtce listen ecss_pus.xml --udp 127.0.0.1:5006 --ws 127.0.0.1:8080
+
+# 13. Import an OpenC3 COSMOS telemetry definition (.txt) into OMG XTCE 1.2 XML
+$ xtce import --from cosmos cmd_tlm.txt -o mission.xml
 ```
 
 Part of [RustSpaceLab/xtce-rs](https://github.com/RustSpaceLab/xtce-rs).
