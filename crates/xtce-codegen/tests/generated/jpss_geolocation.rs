@@ -646,22 +646,28 @@ fn write_bits_be(buf: &mut [u8], bit_offset: usize, width: u32, value: u64) {
     let span = (total as usize).div_ceil(8);
     let shift = (span as u32) * 8 - total;
     if span <= 8 {
-        let bytes = (value << shift).to_be_bytes();
-        let src_start = 8 - span;
+        let bytes = value.wrapping_shl(shift).to_be_bytes();
+        let src_start = 8usize.saturating_sub(span);
         let mut i = 0;
         while i < span {
-            if let Some(slot) = buf.get_mut(first + i) {
-                *slot |= bytes[src_start + i];
+            if let (Some(slot), Some(&b)) = (
+                buf.get_mut(first + i),
+                bytes.get(src_start + i),
+            ) {
+                *slot |= b;
             }
             i += 1;
         }
     } else {
-        let bytes = (u128::from(value) << shift).to_be_bytes();
-        let src_start = 16 - span;
+        let bytes = u128::from(value).wrapping_shl(shift).to_be_bytes();
+        let src_start = 16usize.saturating_sub(span);
         let mut i = 0;
         while i < span {
-            if let Some(slot) = buf.get_mut(first + i) {
-                *slot |= bytes[src_start + i];
+            if let (Some(slot), Some(&b)) = (
+                buf.get_mut(first + i),
+                bytes.get(src_start + i),
+            ) {
+                *slot |= b;
             }
             i += 1;
         }
