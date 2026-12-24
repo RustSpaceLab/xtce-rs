@@ -33,10 +33,12 @@ use xtce_decode::tm_frame::{
 use xtce_decode::{DecodeError, Decoder, PacketIter, SpacePacketBytes};
 use xtce_model::{AlarmLevel, TypeKind, XtceDb};
 use xtce_pus::{
-    AckFlags, BCH_CODEBLOCK_LEN, BCH_DATA_LEN, CLTU_START_SEQ, CLTU_TAIL_SEQ, Clcw, CucTimestamp,
-    MAX_HIL_FRAME_LEN, MAX_TC_FRAME_LEN, ObcHousekeeping, PusHeader, PusPacket, PusResponder,
-    TcFrameHeader, TcParams, TmParams, build_auth_trailer, crc16_ccitt, decode_cltu, encode_cltu,
-    encode_tc, encode_tc_frame, encode_tm, verify_crc16_ccitt,
+    AckFlags, BCH_CODEBLOCK_LEN, BCH_DATA_LEN, CFDP_VERSION, CLTU_START_SEQ, CLTU_TAIL_SEQ,
+    CfdpConditionCode, CfdpDirection, CfdpError, CfdpHeader, CfdpMode, CfdpPduType, CfdpReceiver,
+    Clcw, CucTimestamp, EofPdu, FileDataPdu, MAX_HIL_FRAME_LEN, MAX_TC_FRAME_LEN, MetadataPdu,
+    ObcHousekeeping, PusHeader, PusPacket, PusResponder, TcFrameHeader, TcParams, TmParams,
+    build_auth_trailer, cfdp_checksum, crc16_ccitt, decode_cltu, encode_cltu, encode_tc,
+    encode_tc_frame, encode_tm, verify_crc16_ccitt,
 };
 
 thread_local! {
@@ -1629,6 +1631,173 @@ fn write_hex_into(bytes: &[u8], out: &mut String) {
     }
 }
 
+/// Maximum simulated file size for [`wasm_simulate_cfdp_transfer`].
+const MAX_CFDP_DEMO_BYTES: usize = 4096;
+
+/// Runs a deterministic end-to-end CCSDS 727.0-B-5 CFDP Class 1 file transfer simulation
+/// (`MetadataPdu -> FileDataPdu chunks -> EofPdu`) entirely in memory using
+/// [`xtce_pus::CfdpReceiver`], writing the JSON result into the result buffer.
+///
+/// Pass `corrupt_byte >= 0` (within `0..file_size`) to flip one bit in transit and demonstrate
+/// modular 32-bit CCSDS checksum mismatch detection.
+///
+/// Returns `0` on success, or `1` if the arguments are invalid.
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_simulate_cfdp_transfer(
+    file_size: usize,
+    chunk_size: usize,
+    corrupt_byte: i32,
+) -> i32 {
+    match simulate_cfdp_transfer_to_json(file_size, chunk_size, corrupt_byte) {
+        Ok(json) => {
+            store_result(json.into_bytes());
+            0
+        }
+        Err(err) => store_json_error(&err),
+    }
+}
+
+/// Pure-Rust helper backing [`wasm_simulate_cfdp_transfer`].
+///
+/// # Errors
+///
+/// Returns an error string when `file_size == 0`, `file_size > 4096`, `chunk_size == 0`,
+/// or a PDU fails to encode/parse.
+pub fn simulate_cfdp_transfer_to_json(
+    file_size: usize,
+    chunk_size: usize,
+    corrupt_byte: i32,
+) -> Result<String, String> {
+    if file_size == 0 || file_size > MAX_CFDP_DEMO_BYTES {
+        return Err(format!(
+            "file_size must be in 1..={MAX_CFDP_DEMO_BYTES}, got {file_size}"
+        ));
+    }
+    if chunk_size == 0 {
+        return Err("chunk_size must be greater than 0".to_owned());
+    }
+    let effective_chunk = chunk_size.min(file_size);
+
+    let mut payload = [0u8; MAX_CFDP_DEMO_BYTES];
+    let mut state: u64 = 0x5049_4153_544D_2026;
+    for byte in payload.iter_mut().take(file_size) {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        *byte = (state >> 32) as u8;
+    }
+
+    let expected_checksum = cfdp_checksum(0, &payload[..file_size]);
+    let base_header = CfdpHeader {
+        version: CFDP_VERSION,
+        pdu_type: CfdpPduType::FileDirective,
+        direction: CfdpDirection::TowardReceiver,
+        mode: CfdpMode::Unacknowledged,
+        crc_flag: false,
+        large_file_flag: false,
+        data_field_len: 0,
+        segmentation_control: false,
+        entity_id_len: 2,
+        seq_num_len: 2,
+        source_entity_id: 0x0101,
+        transaction_seq_num: 1,
+        destination_entity_id: 0x0202,
+    };
+
+    let mut pdu_buf = [0u8; MAX_CFDP_DEMO_BYTES + 64];
+    let mut receiver: CfdpReceiver<MAX_CFDP_DEMO_BYTES> = CfdpReceiver::new();
+    let mut pdus_sent: usize = 0;
+
+    // 1. Metadata PDU
+    let meta = MetadataPdu {
+        closure_requested: false,
+        checksum_type: 0,
+        file_size: file_size as u32,
+        source_filename: b"eo_tile.bin",
+        destination_filename: b"/gs/eo_tile.bin",
+    };
+    let meta_len = meta
+        .encode_pdu(&base_header, &mut pdu_buf)
+        .map_err(|e| e.to_string())?;
+    let (_, meta_hdr_len) = CfdpHeader::parse(&pdu_buf[..meta_len]).map_err(|e| e.to_string())?;
+    let rx_meta =
+        MetadataPdu::parse(&pdu_buf[meta_hdr_len..meta_len]).map_err(|e| e.to_string())?;
+    receiver
+        .ingest_metadata(&rx_meta)
+        .map_err(|e| e.to_string())?;
+    pdus_sent += 1;
+
+    // 2. FileData PDUs (streamed in-place with zero heap allocations)
+    let corrupt_idx = usize::try_from(corrupt_byte).ok();
+    let mut offset = 0usize;
+    let mut chunk_buf = [0u8; MAX_CFDP_DEMO_BYTES];
+    let fd_header = CfdpHeader {
+        pdu_type: CfdpPduType::FileData,
+        ..base_header
+    };
+    while offset < file_size {
+        let end = (offset + effective_chunk).min(file_size);
+        let len = end - offset;
+        let slice = &mut chunk_buf[..len];
+        slice.copy_from_slice(&payload[offset..end]);
+        if let Some(bad) = corrupt_idx {
+            if bad >= offset && bad < end {
+                if let Some(b) = slice.get_mut(bad - offset) {
+                    *b ^= 0xFF;
+                }
+            }
+        }
+        transfer_cfdp_chunk(offset, slice, &fd_header, &mut pdu_buf, &mut receiver)?;
+        pdus_sent += 1;
+        offset = end;
+    }
+
+    // 3. EOF PDU & modular checksum verification
+    let eof = EofPdu {
+        condition_code: CfdpConditionCode::NoError as u8,
+        checksum: expected_checksum,
+        file_size: file_size as u32,
+    };
+    let eof_len = eof
+        .encode_pdu(&base_header, &mut pdu_buf)
+        .map_err(|e| e.to_string())?;
+    let (_, eof_hdr_len) = CfdpHeader::parse(&pdu_buf[..eof_len]).map_err(|e| e.to_string())?;
+    let rx_eof = EofPdu::parse(&pdu_buf[eof_hdr_len..eof_len]).map_err(|e| e.to_string())?;
+    pdus_sent += 1;
+
+    let (received_checksum, checksum_ok, status) = match receiver.finalize_eof(&rx_eof) {
+        Ok((_, sum)) => (sum, true, "COMPLETE_OK"),
+        Err(CfdpError::ChecksumMismatch { actual, .. }) => (actual, false, "CHECKSUM_MISMATCH"),
+        Err(err) => return Err(err.to_string()),
+    };
+
+    let mut out = String::with_capacity(224);
+    let _ = write!(
+        out,
+        "{{\"ok\":true,\"file_size\":{file_size},\"chunk_size\":{effective_chunk},\"pdus_sent\":{pdus_sent},\"expected_checksum_hex\":\"{expected_checksum:08x}\",\"received_checksum_hex\":\"{received_checksum:08x}\",\"checksum_ok\":{checksum_ok},\"status\":\"{status}\"}}"
+    );
+    Ok(out)
+}
+
+fn transfer_cfdp_chunk(
+    offset: usize,
+    slice: &[u8],
+    fd_header: &CfdpHeader,
+    pdu_buf: &mut [u8],
+    receiver: &mut CfdpReceiver<MAX_CFDP_DEMO_BYTES>,
+) -> Result<(), String> {
+    let fd = FileDataPdu {
+        offset: offset as u32,
+        data: slice,
+    };
+    let fd_len = fd
+        .encode_pdu(fd_header, pdu_buf)
+        .map_err(|e| e.to_string())?;
+    let (_, fd_hdr_len) = CfdpHeader::parse(&pdu_buf[..fd_len]).map_err(|e| e.to_string())?;
+    let rx_fd = FileDataPdu::parse(&pdu_buf[fd_hdr_len..fd_len]).map_err(|e| e.to_string())?;
+    receiver.ingest_file_data(&rx_fd).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2020,5 +2189,34 @@ mod tests {
         // SAFETY: Passing a null pointer is explicitly handled and returns error code 1.
         let rc_err = unsafe { wasm_encode_cltu_and_tc(0x0123, 2, 7, std::ptr::null(), 0) };
         assert_eq!(rc_err, 1);
+    }
+
+    #[test]
+    fn simulate_cfdp_transfer_verifies_nominal_and_corrupted_checksum() {
+        let ok_json = simulate_cfdp_transfer_to_json(1024, 250, -1).expect("nominal CFDP");
+        assert!(ok_json.contains("\"ok\":true"), "got: {ok_json}");
+        assert!(ok_json.contains("\"checksum_ok\":true"), "got: {ok_json}");
+        assert!(
+            ok_json.contains("\"status\":\"COMPLETE_OK\""),
+            "got: {ok_json}"
+        );
+        assert!(ok_json.contains("\"pdus_sent\":7"), "got: {ok_json}");
+
+        let bad_json = simulate_cfdp_transfer_to_json(1024, 250, 300).expect("corrupted CFDP");
+        assert!(
+            bad_json.contains("\"checksum_ok\":false"),
+            "got: {bad_json}"
+        );
+        assert!(
+            bad_json.contains("\"status\":\"CHECKSUM_MISMATCH\""),
+            "got: {bad_json}"
+        );
+
+        assert!(simulate_cfdp_transfer_to_json(0, 128, -1).is_err());
+        assert!(simulate_cfdp_transfer_to_json(5000, 128, -1).is_err());
+        assert!(simulate_cfdp_transfer_to_json(128, 0, -1).is_err());
+
+        assert_eq!(wasm_simulate_cfdp_transfer(512, 128, -1), 0);
+        assert_eq!(wasm_simulate_cfdp_transfer(0, 128, -1), 1);
     }
 }
