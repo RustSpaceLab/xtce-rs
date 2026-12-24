@@ -26,4 +26,6 @@ cargo build -p xtce-wasm --target wasm32-unknown-unknown --release
 - `wasm_encode_pus_tc_and_hil(apid: u16, seq_count: u16, service: u8, subtype: u8, source_id: u16, app_data_ptr: *const u8, app_data_len: usize, corrupt_crc: u32, sign_auth: u32, counter: u32) -> i32`
 - `wasm_encode_cltu_and_tc(scid: u16, vcid: u8, seq: u8, pus_tc_ptr: *const u8, pus_tc_len: usize) -> i32`
   - Wraps a raw ECSS PUS-C Telecommand in a CCSDS 232.0-B-4 TC Transfer Frame (with CRC-16-CCITT FECF) and a CCSDS 231.0-B-4 CLTU with BCH(63,56) codeblocks, verifies round-trip decoding via `decode_cltu`, encodes a nominal 4-byte COP-1 `Clcw`, and returns JSON with `tc_frame_hex`, `tc_frame_len`, `cltu_hex`, `cltu_len`, `codeblocks`, `clcw_nominal_hex`, and `cltu_decoded_ok`.
+- `wasm_simulate_cfdp_transfer(file_size: usize, chunk_size: usize, corrupt_byte: i32) -> i32`
+  - Simulates an end-to-end `#![no_std]` CCSDS 727.0-B-5 CFDP Class 1 file transfer (`MetadataPdu -> FileDataPdu chunks -> EofPdu`) in memory via `xtce_pus::CfdpReceiver<4096>`, verifying the 32-bit modular CCSDS checksum (with optional byte corruption via `corrupt_byte >= 0`).
 
