@@ -27,6 +27,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 pub mod ccsds_link;
+pub mod cfdp;
 pub mod crc;
 pub mod hil;
 pub mod packet;
@@ -38,6 +39,11 @@ pub use ccsds_link::{
     LinkError, MAX_TC_FRAME_LEN, TC_FECF_LEN, TC_PRIMARY_HEADER_LEN, TcFrameHeader,
     TcSegmentHeader, TcTransferFrame, bch63_56_decode, bch63_56_parity, decode_cltu, encode_cltu,
     encode_tc_frame,
+};
+pub use cfdp::{
+    AckPdu, CFDP_FIXED_HEADER_LEN, CFDP_MAX_HEADER_LEN, CFDP_MIN_HEADER_LEN, CFDP_VERSION,
+    CfdpConditionCode, CfdpDirection, CfdpDirective, CfdpError, CfdpHeader, CfdpMode, CfdpPduType,
+    CfdpReceiver, EofPdu, FileDataPdu, FinishedPdu, MetadataPdu, NakPdu, cfdp_checksum,
 };
 pub use crc::{crc16_ccitt, verify_crc16_ccitt};
 pub use hil::{
