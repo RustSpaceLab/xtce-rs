@@ -1,5 +1,7 @@
 # xtce-rs
 
+[![RustSpaceLab xtce-rs Banner](docs/assets/banner.png)](https://altanix.dev/mission-demo/)
+
 [![CI](https://github.com/RustSpaceLab/xtce-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/RustSpaceLab/xtce-rs/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/xtce-cli.svg)](https://crates.io/crates/xtce-cli)
 [![docs.rs](https://docs.rs/xtce-decode/badge.svg)](https://docs.rs/xtce-decode)
