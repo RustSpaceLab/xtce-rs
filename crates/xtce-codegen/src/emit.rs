@@ -2611,22 +2611,26 @@ fn write_bits_be_helper() -> TokenStream {
             let shift = (span as u32) * 8 - total;
 
             if span <= 8 {
-                let bytes = (value << shift).to_be_bytes();
-                let src_start = 8 - span;
+                let bytes = value.wrapping_shl(shift).to_be_bytes();
+                let src_start = 8usize.saturating_sub(span);
                 let mut i = 0;
                 while i < span {
-                    if let Some(slot) = buf.get_mut(first + i) {
-                        *slot |= bytes[src_start + i];
+                    if let (Some(slot), Some(&b)) =
+                        (buf.get_mut(first + i), bytes.get(src_start + i))
+                    {
+                        *slot |= b;
                     }
                     i += 1;
                 }
             } else {
-                let bytes = (u128::from(value) << shift).to_be_bytes();
-                let src_start = 16 - span;
+                let bytes = u128::from(value).wrapping_shl(shift).to_be_bytes();
+                let src_start = 16usize.saturating_sub(span);
                 let mut i = 0;
                 while i < span {
-                    if let Some(slot) = buf.get_mut(first + i) {
-                        *slot |= bytes[src_start + i];
+                    if let (Some(slot), Some(&b)) =
+                        (buf.get_mut(first + i), bytes.get(src_start + i))
+                    {
+                        *slot |= b;
                     }
                     i += 1;
                 }
@@ -2654,11 +2658,13 @@ fn write_fixed_bits_helper() -> TokenStream {
             let mut i = 0;
             while i < width {
                 let src_pos = start_bit + i;
-                let bit = (right_aligned[src_pos / 8] >> (7 - (src_pos % 8))) & 1;
-                if bit != 0 {
-                    let dst_pos = bit_offset + i;
-                    if let Some(slot) = buf.get_mut(dst_pos / 8) {
-                        *slot |= 1 << (7 - (dst_pos % 8));
+                if let Some(&src_byte) = right_aligned.get(src_pos / 8) {
+                    let bit = (src_byte >> (7 - (src_pos % 8))) & 1;
+                    if bit != 0 {
+                        let dst_pos = bit_offset + i;
+                        if let Some(slot) = buf.get_mut(dst_pos / 8) {
+                            *slot |= 1 << (7 - (dst_pos % 8));
+                        }
                     }
                 }
                 i += 1;
