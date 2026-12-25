@@ -31,6 +31,7 @@ pub mod cfdp;
 pub mod crc;
 pub mod hil;
 pub mod packet;
+pub mod sdls;
 pub mod security;
 pub mod services;
 
@@ -56,6 +57,12 @@ pub use packet::{
     AckFlags, CucTimestamp, PEC_LEN, PRIMARY_HEADER_LEN, PUS_VERSION_C, PusError, PusHeader,
     PusPacket, TC_SECONDARY_HEADER_LEN, TM_SECONDARY_HEADER_LEN, TcParams, TmParams, encode_tc,
     encode_tm,
+};
+pub use sdls::{
+    SDLS_HEADER_LEN, SDLS_IV_LEN, SDLS_IV_SALT_LEN, SDLS_KEY_LEN, SDLS_OVERHEAD_LEN,
+    SDLS_REPLAY_WINDOW_SIZE, SDLS_SEQ_LEN, SDLS_TAG_LEN, SdlsError, SdlsSecurityAssociation,
+    SdlsSecurityHeader, SdlsServiceType, aes128_encrypt_block, aes128_gcm_auth_tag,
+    aes128_gcm_decrypt_in_place, aes128_gcm_encrypt_in_place,
 };
 pub use security::{
     AUTH_KEY_LEN, ERR_CODE_AUTH_FAILED, ERR_CODE_REPLAY_DETECTED, SecurityError,
