@@ -173,7 +173,7 @@ checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
 
 [[package]]
 name = "xtce-decode"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "thiserror",
  "xtce-model",
@@ -181,7 +181,7 @@ dependencies = [
 
 [[package]]
 name = "xtce-model"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "quick-xml",
  "thiserror",
@@ -189,7 +189,7 @@ dependencies = [
 
 [[package]]
 name = "xtce-py"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "pyo3",
  "xtce-decode",
