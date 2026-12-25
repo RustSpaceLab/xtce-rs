@@ -2073,12 +2073,8 @@ pub fn simulate_sdls_frame_to_json(
 
     let mut tx_sa = SdlsSecurityAssociation::new(spi, mode, DEMO_KEY, DEMO_SALT);
     let mut secured_buf = [0u8; MAX_HIL_FRAME_LEN + SDLS_OVERHEAD_LEN];
-    let mut secured_len = 0usize;
-    for _ in 0..=used_seq {
-        secured_len = tx_sa
-            .apply_security(aad, payload, &mut secured_buf)
-            .map_err(|e| e.to_string())?;
-    }
+    let secured_len = apply_sdls_with_seq(&mut tx_sa, used_seq, aad, payload, &mut secured_buf)
+        .map_err(|e| e.to_string())?;
 
     let secured_mut = secured_buf
         .get_mut(..secured_len)
@@ -2121,6 +2117,20 @@ pub fn simulate_sdls_frame_to_json(
     let _ = write!(out, "\",\"verified\":{verified},\"status\":\"{status}\"}}");
 
     Ok(out)
+}
+
+fn apply_sdls_with_seq(
+    tx_sa: &mut SdlsSecurityAssociation,
+    used_seq: u32,
+    aad: &[u8],
+    payload: &[u8],
+    secured_buf: &mut [u8],
+) -> Result<usize, SdlsError> {
+    let mut secured_len = 0usize;
+    for _ in 0..=used_seq {
+        secured_len = tx_sa.apply_security(aad, payload, secured_buf)?;
+    }
+    Ok(secured_len)
 }
 
 #[cfg(test)]
