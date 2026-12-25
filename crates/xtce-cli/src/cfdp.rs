@@ -278,17 +278,7 @@ pub fn recv_file(pdu_in: &Path, out: &Path) -> Result<RecvSummary, Box<dyn std::
                 match directive {
                     CfdpDirective::Metadata => {
                         let meta = MetadataPdu::parse(data_field)?;
-                        let size = usize::try_from(meta.file_size)
-                            .map_err(|_| "CFDP file size does not fit usize")?;
-                        if size > MAX_RECV_FILE_BYTES {
-                            return Err(format!(
-                                "CFDP file size {size} byte(s) exceeds safety cap {MAX_RECV_FILE_BYTES} byte(s)"
-                            )
-                            .into());
-                        }
-                        file_buf.clear();
-                        file_buf.resize(size, 0);
-                        expected_size = size;
+                        expected_size = ingest_metadata_pdu(&meta, &mut file_buf)?;
                         has_metadata = true;
                         file_data_pdus = 0;
                         eof_checksum = None;
@@ -475,6 +465,22 @@ fn read_directive(data_field: &[u8]) -> Result<CfdpDirective, Box<dyn std::error
         return Err("empty CFDP file directive data field".into());
     };
     Ok(CfdpDirective::try_from_u8(code)?)
+}
+
+fn ingest_metadata_pdu(
+    meta: &MetadataPdu<'_>,
+    file_buf: &mut Vec<u8>,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let size = usize::try_from(meta.file_size).map_err(|_| "CFDP file size does not fit usize")?;
+    if size > MAX_RECV_FILE_BYTES {
+        return Err(format!(
+            "CFDP file size {size} byte(s) exceeds safety cap {MAX_RECV_FILE_BYTES} byte(s)"
+        )
+        .into());
+    }
+    file_buf.clear();
+    file_buf.resize(size, 0);
+    Ok(size)
 }
 
 fn copy_file_data_segment(
