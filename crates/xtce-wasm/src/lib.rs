@@ -26,6 +26,10 @@ use std::alloc::{Layout, alloc, dealloc};
 use std::cell::RefCell;
 use std::fmt::Write as _;
 
+use xtce_decode::aos_frame::{
+    AOS_FECF_LEN, AOS_MAX_VCID, AOS_MPDU_HEADER_LEN, AOS_OCF_LEN, AOS_PRIMARY_HEADER_LEN,
+    AosFrameConfig, AosFrameError, AosFrameReassembler,
+};
 use xtce_decode::tm_frame::{
     FHP_NO_HEADER, IDLE_PACKET_APID, TM_FECF_LEN, TM_OCF_LEN, TM_PRIMARY_HEADER_LEN, TmFrameConfig,
     TmFrameError, TmFrameReassembler,
@@ -36,9 +40,10 @@ use xtce_pus::{
     AckFlags, BCH_CODEBLOCK_LEN, BCH_DATA_LEN, CFDP_VERSION, CLTU_START_SEQ, CLTU_TAIL_SEQ,
     CfdpConditionCode, CfdpDirection, CfdpError, CfdpHeader, CfdpMode, CfdpPduType, CfdpReceiver,
     Clcw, CucTimestamp, EofPdu, FileDataPdu, MAX_HIL_FRAME_LEN, MAX_TC_FRAME_LEN, MetadataPdu,
-    ObcHousekeeping, PusHeader, PusPacket, PusResponder, TcFrameHeader, TcParams, TmParams,
-    build_auth_trailer, cfdp_checksum, crc16_ccitt, decode_cltu, encode_cltu, encode_tc,
-    encode_tc_frame, encode_tm, verify_crc16_ccitt,
+    ObcHousekeeping, PusHeader, PusPacket, PusResponder, SDLS_IV_SALT_LEN, SDLS_KEY_LEN,
+    SDLS_OVERHEAD_LEN, SDLS_TAG_LEN, SdlsError, SdlsSecurityAssociation, SdlsServiceType,
+    TcFrameHeader, TcParams, TmParams, build_auth_trailer, cfdp_checksum, crc16_ccitt, decode_cltu,
+    encode_cltu, encode_tc, encode_tc_frame, encode_tm, verify_crc16_ccitt,
 };
 
 thread_local! {
@@ -218,6 +223,68 @@ pub unsafe extern "C" fn wasm_decode_tm_frames(
         xml_str,
         frames_bytes,
         frame_length,
+        has_fecf != 0,
+        vcid_filter,
+        limit,
+    ) {
+        Ok(json) => {
+            store_result(json.into_bytes());
+            0
+        }
+        Err(err) => store_json_error(&err),
+    }
+}
+
+/// Reassembles fixed-length CCSDS 732.0-B-4 AOS Transfer Frames (`M_PDU` service) into
+/// CCSDS 133.0-B-2 Space Packets directly in WebAssembly linear memory, decodes them against an
+/// XTCE 1.2 XML definition, and writes the complete JSON report into the result buffer.
+///
+/// Pass `vcid_filter < 0` to accept all Virtual Channels (`0..=63`), or `0..=63` to filter
+/// reassembly to a single Virtual Channel. Set `has_ocf != 0` when each transfer frame carries
+/// a 4-byte Operational Control Field, and `has_fecf != 0` when each frame carries a trailing
+/// 2-byte CRC-16-CCITT Frame Error Control Field.
+///
+/// Returns `0` on success, or `1` on fatal error.
+///
+/// # Safety
+///
+/// `xml_ptr` and `frames_ptr` must point to valid byte slices of lengths `xml_len` and
+/// `frames_len` in linear memory.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn wasm_decode_aos_frames(
+    xml_ptr: *const u8,
+    xml_len: usize,
+    frames_ptr: *const u8,
+    frames_len: usize,
+    frame_length: usize,
+    insert_zone_len: usize,
+    has_ocf: u32,
+    has_fecf: u32,
+    vcid_filter: i32,
+    max_packets: usize,
+) -> i32 {
+    if xml_ptr.is_null() || xml_len == 0 {
+        return store_json_error("empty XTCE XML buffer");
+    }
+    if frames_ptr.is_null() || frames_len == 0 {
+        return store_json_error("empty AOS transfer frame buffer");
+    }
+    // SAFETY: Caller guarantees both slices are valid in linear memory.
+    let xml_bytes = unsafe { std::slice::from_raw_parts(xml_ptr, xml_len) };
+    // SAFETY: Caller guarantees both slices are valid in linear memory.
+    let frames_bytes = unsafe { std::slice::from_raw_parts(frames_ptr, frames_len) };
+    let Ok(xml_str) = std::str::from_utf8(xml_bytes) else {
+        return store_json_error("XTCE XML is not valid UTF-8");
+    };
+
+    let limit = if max_packets == 0 { 500 } else { max_packets };
+    match decode_aos_frames_to_json(
+        xml_str,
+        frames_bytes,
+        frame_length,
+        insert_zone_len,
+        has_ocf != 0,
         has_fecf != 0,
         vcid_filter,
         limit,
@@ -875,6 +942,132 @@ pub fn decode_tm_frames_to_json(
     Ok(out)
 }
 
+/// Reassembles fixed-length CCSDS 732.0-B-4 AOS Transfer Frames (`M_PDU` service) into
+/// CCSDS 133.0-B-2 Space Packets and decodes them against an XTCE 1.2 XML definition,
+/// returning a JSON report.
+///
+/// `vcid_filter < 0` accepts all Virtual Channels (`0..=63`); values `0..=63` filter packet
+/// reassembly to that single Virtual Channel.
+///
+/// # Errors
+///
+/// Returns an error string if `vcid_filter > 63`, `frame_length` is smaller than the minimum
+/// valid AOS transfer frame length, or the XTCE XML cannot be parsed / has no root container.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_aos_frames_to_json(
+    xml_str: &str,
+    frames_bytes: &[u8],
+    frame_length: usize,
+    insert_zone_len: usize,
+    has_ocf: bool,
+    has_fecf: bool,
+    vcid_filter: i32,
+    max_packets: usize,
+) -> Result<String, String> {
+    let virtual_channel = if vcid_filter < 0 {
+        None
+    } else if vcid_filter <= i32::from(AOS_MAX_VCID) {
+        Some(vcid_filter as u8)
+    } else {
+        return Err(format!(
+            "invalid AOS VCID filter {vcid_filter} (expected < 0 for all or 0..={AOS_MAX_VCID})"
+        ));
+    };
+
+    let min_frame_len = AOS_PRIMARY_HEADER_LEN
+        .saturating_add(insert_zone_len)
+        .saturating_add(AOS_MPDU_HEADER_LEN)
+        .saturating_add(if has_ocf { AOS_OCF_LEN } else { 0 })
+        .saturating_add(if has_fecf { AOS_FECF_LEN } else { 0 });
+    if frame_length < min_frame_len {
+        return Err(format!(
+            "AOS transfer frame length {frame_length} is below minimum {min_frame_len} byte(s)"
+        ));
+    }
+
+    let db = XtceDb::from_xml(xml_str).map_err(|e| e.to_string())?;
+    let stats = db.stats();
+    let decoder = Decoder::new(&db).map_err(|e| e.to_string())?;
+
+    let root_name = db
+        .space_systems()
+        .first()
+        .map_or("Unknown", |ss| db.name(ss.name));
+
+    let mut reassembler = AosFrameReassembler::new(AosFrameConfig {
+        frame_length,
+        insert_zone_length: insert_zone_len,
+        has_ocf,
+        has_fecf,
+        virtual_channel,
+    });
+
+    let mut frames_processed = 0usize;
+    let mut fecf_errors = 0usize;
+    let mut frame_errors = 0usize;
+    let mut vcid_counts = [0usize; (AOS_MAX_VCID as usize) + 1];
+    let mut acc = PacketBatchAccumulator::new(max_packets);
+
+    let chunks = frames_bytes.chunks_exact(frame_length);
+    let trailing_bytes = chunks.remainder().len();
+
+    for chunk in chunks {
+        frames_processed += 1;
+        match reassembler.push_frame_with(chunk, |packet_bytes| {
+            acc.process_packet(&db, &decoder, packet_bytes);
+        }) {
+            Ok(header) => {
+                if let Some(count) = vcid_counts.get_mut(usize::from(header.virtual_channel_id)) {
+                    *count += 1;
+                }
+            }
+            Err(AosFrameError::FecfMismatch { .. }) => {
+                fecf_errors += 1;
+            }
+            Err(_) => {
+                frame_errors += 1;
+            }
+        }
+    }
+    acc.finish_packets_json();
+
+    let mut out = String::with_capacity(acc.packets_json.len() + 1024);
+    out.push_str("{\"ok\":true,\"root_space_system\":");
+    push_json_str(&mut out, root_name);
+    let _ = write!(
+        out,
+        ",\"frame_length\":{frame_length},\"insert_zone_len\":{insert_zone_len},\"has_ocf\":{has_ocf},\"has_fecf\":{has_fecf},\"vcid_filter\":"
+    );
+    if let Some(vcid) = virtual_channel {
+        let _ = write!(out, "{vcid}");
+    } else {
+        out.push_str("null");
+    }
+    let _ = write!(
+        out,
+        ",\"input_bytes\":{},\"trailing_bytes\":{trailing_bytes},\"frames_processed\":{frames_processed},\"fecf_errors\":{fecf_errors},\"frame_errors\":{frame_errors},\"vcid_counts\":",
+        frames_bytes.len()
+    );
+    append_vcid_counts_json(&mut out, &vcid_counts);
+    let _ = write!(
+        out,
+        ",\"packets_reassembled\":{},\"decoded_packets\":{},\"unrecognized_packets\":{},\"failed_packets\":{},\"crc_valid_packets\":{},\"stream_bytes\":{}",
+        acc.total_packets,
+        acc.decoded_packets,
+        acc.unrecognized_packets,
+        acc.failed_packets,
+        acc.crc_valid_packets,
+        acc.payload_bytes
+    );
+    append_db_stats_json(&mut out, &stats);
+    append_container_distribution_json(&mut out, &acc.container_counts);
+    out.push_str(",\"packets\":");
+    out.push_str(&acc.packets_json);
+    out.push('}');
+
+    Ok(out)
+}
+
 fn append_db_stats_json(out: &mut String, stats: &xtce_model::Stats) {
     let _ = write!(
         out,
@@ -901,7 +1094,7 @@ fn append_container_distribution_json(out: &mut String, container_counts: &[(&st
     out.push(']');
 }
 
-fn append_vcid_counts_json(out: &mut String, vcid_counts: &[usize; 8]) {
+fn append_vcid_counts_json(out: &mut String, vcid_counts: &[usize]) {
     out.push('{');
     let mut first = true;
     for (vcid, &count) in vcid_counts.iter().enumerate() {
@@ -1798,6 +1991,148 @@ fn transfer_cfdp_chunk(
     receiver.ingest_file_data(&rx_fd).map_err(|e| e.to_string())
 }
 
+/// Runs a deterministic CCSDS 355.0-B-2 SDLS (AES-128-GCM) protection and verification simulation
+/// over a real ECSS PUS-C `TC[17,1]` Are-You-Alive packet in memory and writes the JSON result
+/// into the result buffer.
+///
+/// The 6-byte CCSDS Space Packet primary header is authenticated as AAD while the remaining packet
+/// bytes (TC secondary header + PEC) form the SDLS payload. `seq` is clamped to `0..=64` so the
+/// demo advances the Security Association sequence counter cleanly in bounded time.
+///
+/// Set `encrypt != 0` for `AEAD_ENCRYPT` (`AuthenticatedEncryption`), or `0` for `AUTH_ONLY`
+/// (`AuthenticationOnly`). Pass `tamper_byte >= 0` (within `0..secured_len`) to flip one byte in
+/// transit (`^= 0xFF`) and verify constant-time tag/SPI rejection (`"AUTH_FAILED"`).
+///
+/// Both `"AUTH_OK"` and `"AUTH_FAILED"` are valid simulation outcomes and return `0`; `1` is
+/// returned only on unexpected encoding or internal errors.
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_simulate_sdls_frame(
+    spi: u16,
+    seq: u32,
+    encrypt: u32,
+    tamper_byte: i32,
+) -> i32 {
+    match simulate_sdls_frame_to_json(spi, seq, encrypt != 0, tamper_byte) {
+        Ok(json) => {
+            store_result(json.into_bytes());
+            0
+        }
+        Err(err) => store_json_error(&err),
+    }
+}
+
+/// Pure-Rust helper backing [`wasm_simulate_sdls_frame`].
+///
+/// Encodes a real ECSS PUS-C `TC[17,1]` packet, splits its 6-byte CCSDS primary header as AAD and
+/// the remaining bytes as payload, applies CCSDS 355.0-B-2 SDLS protection via
+/// [`SdlsSecurityAssociation::apply_security`], optionally flips one byte at `tamper_byte`, and
+/// verifies the frame on a fresh receiver [`SdlsSecurityAssociation`].
+///
+/// # Errors
+///
+/// Returns an error string if the `TC[17,1]` packet or SDLS framing fails unexpectedly.
+pub fn simulate_sdls_frame_to_json(
+    spi: u16,
+    seq: u32,
+    encrypt: bool,
+    tamper_byte: i32,
+) -> Result<String, String> {
+    const DEMO_KEY: [u8; SDLS_KEY_LEN] = *b"RUSTSPACELAB2027";
+    const DEMO_SALT: [u8; SDLS_IV_SALT_LEN] = [0x50, 0x49, 0x41, 0x53];
+    const MAX_DEMO_SEQ: u32 = 64;
+    const CCSDS_HDR_LEN: usize = 6;
+
+    let used_seq = seq.min(MAX_DEMO_SEQ);
+    let (mode, mode_label) = if encrypt {
+        (SdlsServiceType::AuthenticatedEncryption, "AEAD_ENCRYPT")
+    } else {
+        (SdlsServiceType::AuthenticationOnly, "AUTH_ONLY")
+    };
+
+    let mut tc_buf = [0u8; MAX_HIL_FRAME_LEN];
+    let tc_len = encode_tc(
+        &TcParams {
+            apid: 0x010,
+            sequence_count: (used_seq & 0x3FFF) as u16,
+            ack: AckFlags::ACCEPT_AND_COMPLETE,
+            service: 17,
+            subtype: 1,
+            source_id: 0x0042,
+        },
+        &[],
+        &mut tc_buf,
+    )
+    .map_err(|e| format!("TC encode error: {e:?}"))?;
+
+    let tc_bytes = tc_buf
+        .get(..tc_len)
+        .ok_or_else(|| String::from("encoded TC length out of bounds"))?;
+    let (aad, payload) = tc_bytes
+        .split_at_checked(CCSDS_HDR_LEN)
+        .ok_or_else(|| String::from("encoded TC shorter than CCSDS primary header"))?;
+
+    let mut tx_sa = SdlsSecurityAssociation::new(spi, mode, DEMO_KEY, DEMO_SALT);
+    let mut secured_buf = [0u8; MAX_HIL_FRAME_LEN + SDLS_OVERHEAD_LEN];
+    let secured_len = apply_sdls_with_seq(&mut tx_sa, used_seq, aad, payload, &mut secured_buf)
+        .map_err(|e| e.to_string())?;
+
+    let secured_mut = secured_buf
+        .get_mut(..secured_len)
+        .ok_or_else(|| String::from("SDLS secured length out of bounds"))?;
+    if tamper_byte >= 0 {
+        if let Some(byte) = secured_mut.get_mut(tamper_byte as usize) {
+            *byte ^= 0xFF;
+        }
+    }
+    let secured: &[u8] = secured_mut;
+
+    let tag_start = secured_len.saturating_sub(SDLS_TAG_LEN);
+    let tag = secured
+        .get(tag_start..secured_len)
+        .ok_or_else(|| String::from("SDLS tag slice out of bounds"))?;
+
+    let mut rx_sa = SdlsSecurityAssociation::new(spi, mode, DEMO_KEY, DEMO_SALT);
+    let mut plain_out = [0u8; MAX_HIL_FRAME_LEN];
+    let (verified, status) = match rx_sa.process_security(aad, secured, &mut plain_out) {
+        Ok(dec_len) if dec_len == payload.len() && plain_out.get(..dec_len) == Some(payload) => {
+            (true, "AUTH_OK")
+        }
+        Ok(_) | Err(SdlsError::AuthenticationFailed | SdlsError::UnknownSpi { .. }) => {
+            (false, "AUTH_FAILED")
+        }
+        Err(err) => return Err(err.to_string()),
+    };
+
+    let mut out = String::with_capacity(256 + payload.len() * 2 + secured_len * 2);
+    let _ = write!(
+        out,
+        "{{\"ok\":true,\"spi\":{spi},\"seq\":{used_seq},\"mode\":\"{mode_label}\",\"plaintext_len\":{},\"secured_len\":{secured_len},\"plaintext_hex\":\"",
+        payload.len()
+    );
+    write_hex_into(payload, &mut out);
+    out.push_str("\",\"secured_hex\":\"");
+    write_hex_into(secured, &mut out);
+    out.push_str("\",\"tag_hex\":\"");
+    write_hex_into(tag, &mut out);
+    let _ = write!(out, "\",\"verified\":{verified},\"status\":\"{status}\"}}");
+
+    Ok(out)
+}
+
+fn apply_sdls_with_seq(
+    tx_sa: &mut SdlsSecurityAssociation,
+    used_seq: u32,
+    aad: &[u8],
+    payload: &[u8],
+    secured_buf: &mut [u8],
+) -> Result<usize, SdlsError> {
+    let mut secured_len = 0usize;
+    for _ in 0..=used_seq {
+        secured_len = tx_sa.apply_security(aad, payload, secured_buf)?;
+    }
+    Ok(secured_len)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2218,5 +2553,249 @@ mod tests {
 
         assert_eq!(wasm_simulate_cfdp_transfer(512, 128, -1), 0);
         assert_eq!(wasm_simulate_cfdp_transfer(0, 128, -1), 1);
+    }
+
+    fn make_aos_frame(
+        vcid: u8,
+        vc_fc: u32,
+        insert_zone: &[u8],
+        fhp: u16,
+        packet_zone: &[u8],
+        ocf: Option<[u8; AOS_OCF_LEN]>,
+        with_fecf: bool,
+    ) -> Vec<u8> {
+        let mut frame = Vec::new();
+        let scid: u8 = 0x42;
+        let word0 = (1u16 << 14) | (u16::from(scid) << 6) | u16::from(vcid & AOS_MAX_VCID);
+        frame.extend_from_slice(&word0.to_be_bytes());
+        let fc_bytes = vc_fc.to_be_bytes();
+        frame.extend_from_slice(&fc_bytes[1..4]);
+        frame.push(0x00);
+        frame.extend_from_slice(insert_zone);
+        frame.extend_from_slice(&(fhp & 0x07FF).to_be_bytes());
+        frame.extend_from_slice(packet_zone);
+        if let Some(ocf_bytes) = ocf {
+            frame.extend_from_slice(&ocf_bytes);
+        }
+        if with_fecf {
+            let crc = xtce_decode::tm_frame::crc16_ccitt(&frame);
+            frame.extend_from_slice(&crc.to_be_bytes());
+        }
+        frame
+    }
+
+    #[test]
+    fn simulate_sdls_frame_encrypt_auth_only_and_tamper_rejection() {
+        // AEAD_ENCRYPT nominal round-trip with bounded sequence advance.
+        let enc_json =
+            simulate_sdls_frame_to_json(0x0101, 5, true, -1).expect("AEAD encrypt simulation");
+        assert!(enc_json.contains("\"ok\":true"), "got: {enc_json}");
+        assert!(enc_json.contains("\"spi\":257"), "got: {enc_json}");
+        assert!(enc_json.contains("\"seq\":5"), "got: {enc_json}");
+        assert!(
+            enc_json.contains("\"mode\":\"AEAD_ENCRYPT\""),
+            "got: {enc_json}"
+        );
+        assert!(enc_json.contains("\"verified\":true"), "got: {enc_json}");
+        assert!(
+            enc_json.contains("\"status\":\"AUTH_OK\""),
+            "got: {enc_json}"
+        );
+
+        // Verify seq is clamped to 64.
+        let clamped_json =
+            simulate_sdls_frame_to_json(0x0101, 999, true, -1).expect("clamped seq simulation");
+        assert!(clamped_json.contains("\"seq\":64"), "got: {clamped_json}");
+        assert!(
+            clamped_json.contains("\"status\":\"AUTH_OK\""),
+            "got: {clamped_json}"
+        );
+
+        // AUTH_ONLY nominal round-trip: payload remains plaintext inside secured_hex.
+        let auth_json =
+            simulate_sdls_frame_to_json(0x0202, 0, false, -1).expect("AUTH_ONLY simulation");
+        assert!(
+            auth_json.contains("\"mode\":\"AUTH_ONLY\""),
+            "got: {auth_json}"
+        );
+        assert!(auth_json.contains("\"verified\":true"), "got: {auth_json}");
+        assert!(
+            auth_json.contains("\"status\":\"AUTH_OK\""),
+            "got: {auth_json}"
+        );
+        assert!(
+            auth_json.contains("\"plaintext_len\":7,\"secured_len\":37"),
+            "got: {auth_json}"
+        );
+
+        // Tamper in payload body -> AUTH_FAILED.
+        let tampered_body =
+            simulate_sdls_frame_to_json(0x0101, 2, true, 16).expect("tampered body simulation");
+        assert!(
+            tampered_body.contains("\"verified\":false"),
+            "got: {tampered_body}"
+        );
+        assert!(
+            tampered_body.contains("\"status\":\"AUTH_FAILED\""),
+            "got: {tampered_body}"
+        );
+
+        // Tamper in SPI header byte 0 -> AUTH_FAILED (not fatal error).
+        let tampered_spi =
+            simulate_sdls_frame_to_json(0x0101, 2, true, 0).expect("tampered SPI simulation");
+        assert!(
+            tampered_spi.contains("\"verified\":false"),
+            "got: {tampered_spi}"
+        );
+        assert!(
+            tampered_spi.contains("\"status\":\"AUTH_FAILED\""),
+            "got: {tampered_spi}"
+        );
+
+        // C-ABI export `wasm_simulate_sdls_frame`.
+        assert_eq!(wasm_simulate_sdls_frame(0x0101, 3, 1, -1), 0);
+        // SAFETY: `wasm_result_ptr` / `wasm_result_len` point to the thread-local result buffer.
+        let abi_ok = unsafe {
+            std::str::from_utf8(std::slice::from_raw_parts(
+                wasm_result_ptr(),
+                wasm_result_len(),
+            ))
+            .expect("valid UTF-8 JSON")
+        };
+        assert!(abi_ok.contains("\"status\":\"AUTH_OK\""), "got: {abi_ok}");
+
+        assert_eq!(wasm_simulate_sdls_frame(0x0101, 3, 0, 14), 0);
+        // SAFETY: `wasm_result_ptr` / `wasm_result_len` point to the thread-local result buffer.
+        let abi_bad = unsafe {
+            std::str::from_utf8(std::slice::from_raw_parts(
+                wasm_result_ptr(),
+                wasm_result_len(),
+            ))
+            .expect("valid UTF-8 JSON")
+        };
+        assert!(
+            abi_bad.contains("\"status\":\"AUTH_FAILED\""),
+            "got: {abi_bad}"
+        );
+    }
+
+    #[test]
+    fn decode_aos_frames_reassembles_fragmented_packet_with_insert_zone_ocf_fecf() {
+        // 10-byte Space Packet: 6-byte CCSDS header + 4-byte payload (VBUS=21000 mV -> CRITICAL, TEMP=24 C -> NORMAL)
+        let mut payload = Vec::with_capacity(4);
+        payload.extend_from_slice(&21_000u16.to_be_bytes());
+        payload.extend_from_slice(&24i16.to_be_bytes());
+        let pkt = make_ccsds_packet(0x042, 7, &payload);
+        assert_eq!(pkt.len(), 10);
+
+        let insert_zone = [0xAA, 0xBB, 0xCC, 0xDD];
+        let ocf = [0x01, 0x02, 0x03, 0x04];
+        let idle_pkt = make_ccsds_packet(IDLE_PACKET_APID, 0, &[0x11, 0x22]);
+        assert_eq!(idle_pkt.len(), 8);
+
+        // Fixed AOS frame length = 27 bytes:
+        // 6-byte primary header + 4-byte insert zone + 2-byte M_PDU header + 9-byte packet zone + 4-byte OCF + 2-byte FECF.
+        let f1 = make_aos_frame(42, 0, &insert_zone, 0, &pkt[0..9], Some(ocf), true);
+        let mut pz2 = Vec::with_capacity(9);
+        pz2.extend_from_slice(&pkt[9..10]);
+        pz2.extend_from_slice(&idle_pkt);
+        let f2 = make_aos_frame(42, 1, &insert_zone, 1, &pz2, Some(ocf), true);
+        assert_eq!(f1.len(), 27);
+        assert_eq!(f2.len(), 27);
+
+        let mut stream = Vec::with_capacity(54);
+        stream.extend_from_slice(&f1);
+        stream.extend_from_slice(&f2);
+
+        let json = decode_aos_frames_to_json(ALARM_CCSDS_XML, &stream, 27, 4, true, true, -1, 100)
+            .expect("reassembles and decodes fragmented AOS packet");
+        assert!(json.contains("\"ok\":true"), "got: {json}");
+        assert!(json.contains("\"insert_zone_len\":4"), "got: {json}");
+        assert!(json.contains("\"has_ocf\":true"), "got: {json}");
+        assert!(json.contains("\"has_fecf\":true"), "got: {json}");
+        assert!(json.contains("\"frames_processed\":2"), "got: {json}");
+        assert!(json.contains("\"fecf_errors\":0"), "got: {json}");
+        assert!(json.contains("\"vcid_counts\":{\"42\":2}"), "got: {json}");
+        assert!(json.contains("\"packets_reassembled\":1"), "got: {json}");
+        assert!(json.contains("\"decoded_packets\":1"), "got: {json}");
+        assert!(json.contains("\"max_alarm\":\"CRITICAL\""), "got: {json}");
+        assert!(
+            json.contains("\"name\":\"VBUS\",\"raw\":\"21000\",\"eng\":\"21\",\"unit\":\"V\",\"alarm\":\"CRITICAL\",\"valid_range\":true"),
+            "got: {json}"
+        );
+
+        // Verify FECF CRC-16-CCITT error detection on a corrupted frame.
+        let mut bad_frame = f1;
+        let last = bad_frame.len() - 1;
+        bad_frame[last] ^= 0xFF;
+        let bad_json =
+            decode_aos_frames_to_json(ALARM_CCSDS_XML, &bad_frame, 27, 4, true, true, -1, 100)
+                .expect("reports FECF error without failing");
+        assert!(bad_json.contains("\"fecf_errors\":1"), "got: {bad_json}");
+        assert!(
+            bad_json.contains("\"packets_reassembled\":0"),
+            "got: {bad_json}"
+        );
+
+        // Verify VCID filtering (VCID 63 ignores packets on VCID 42).
+        let filtered_json =
+            decode_aos_frames_to_json(ALARM_CCSDS_XML, &stream, 27, 4, true, true, 63, 100)
+                .expect("filters VCID cleanly");
+        assert!(
+            filtered_json.contains("\"vcid_filter\":63"),
+            "got: {filtered_json}"
+        );
+        assert!(
+            filtered_json.contains("\"vcid_counts\":{\"42\":2}"),
+            "got: {filtered_json}"
+        );
+        assert!(
+            filtered_json.contains("\"packets_reassembled\":0"),
+            "got: {filtered_json}"
+        );
+
+        // Reject out-of-range VCID filter (> 63) and too-small frame length.
+        assert!(
+            decode_aos_frames_to_json(ALARM_CCSDS_XML, &stream, 27, 4, true, true, 64, 100)
+                .is_err()
+        );
+        assert!(
+            decode_aos_frames_to_json(ALARM_CCSDS_XML, &stream, 17, 4, true, true, -1, 100)
+                .is_err()
+        );
+
+        // Exercise C-ABI export `wasm_decode_aos_frames` (happy path + null buffer error).
+        // SAFETY: Both slices are valid UTF-8 / byte buffers for the duration of the call.
+        let rc = unsafe {
+            wasm_decode_aos_frames(
+                ALARM_CCSDS_XML.as_ptr(),
+                ALARM_CCSDS_XML.len(),
+                stream.as_ptr(),
+                stream.len(),
+                27,
+                4,
+                1,
+                1,
+                -1,
+                0,
+            )
+        };
+        assert_eq!(rc, 0);
+        // SAFETY: `wasm_result_ptr` / `wasm_result_len` point to the thread-local result buffer.
+        let abi_json = unsafe {
+            std::str::from_utf8(std::slice::from_raw_parts(
+                wasm_result_ptr(),
+                wasm_result_len(),
+            ))
+            .expect("valid UTF-8 JSON")
+        };
+        assert!(abi_json.contains("\"packets_reassembled\":1"));
+        assert!(abi_json.contains("\"max_alarm\":\"CRITICAL\""));
+
+        // SAFETY: Passing null pointers is explicitly handled and returns error code 1.
+        let rc_err = unsafe {
+            wasm_decode_aos_frames(std::ptr::null(), 0, std::ptr::null(), 0, 27, 4, 1, 1, -1, 0)
+        };
+        assert_eq!(rc_err, 1);
     }
 }
