@@ -33,8 +33,8 @@ use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyString};
 use xtce_decode::{
-    AlarmLevel, DecodeError, Decoder, EngValue, PacketIter, RawValue, TmFrameConfig,
-    TmFrameReassembler,
+    AlarmLevel, AosFrameConfig, AosFrameReassembler, DecodeError, Decoder, EngValue, PacketIter,
+    RawValue, TmFrameConfig, TmFrameReassembler,
 };
 use xtce_model::{ParamId, XtceDb};
 
@@ -271,6 +271,66 @@ impl Definition {
             .collect()
     }
 
+    /// Reassembles fixed-length CCSDS 732.0-B-4 AOS Transfer Frames and decodes every
+    /// extracted Space Packet.
+    #[pyo3(signature = (data, frame_length, *, insert_zone_length = 0, has_ocf = false, has_fecf = false, vcid = None, root = None, raw = false, skip_unrecognized = false, include_alarms = false))]
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+    fn decode_aos_frames(
+        &self,
+        py: Python<'_>,
+        data: &[u8],
+        frame_length: usize,
+        insert_zone_length: usize,
+        has_ocf: bool,
+        has_fecf: bool,
+        vcid: Option<u8>,
+        root: Option<&str>,
+        raw: bool,
+        skip_unrecognized: bool,
+        include_alarms: bool,
+    ) -> PyResult<Vec<Py<PyDict>>> {
+        if frame_length == 0 {
+            return Err(PyValueError::new_err("frame_length must be greater than 0"));
+        }
+        if data.len() % frame_length != 0 {
+            return Err(PyValueError::new_err(format!(
+                "AOS frame stream length ({} bytes) is not a multiple of frame_length ({frame_length})",
+                data.len()
+            )));
+        }
+        if let Some(vc) = vcid {
+            if vc > 63 {
+                return Err(PyValueError::new_err(format!(
+                    "AOS virtual channel ID must be in 0..=63, got {vc}"
+                )));
+            }
+        }
+
+        let decoder = self.decoder(root)?;
+        let config = AosFrameConfig {
+            frame_length,
+            insert_zone_length,
+            has_ocf,
+            has_fecf,
+            virtual_channel: vcid,
+        };
+
+        let rows = py.detach(|| {
+            decode_aos_frame_rows(
+                &decoder,
+                data,
+                config,
+                raw,
+                skip_unrecognized,
+                include_alarms,
+            )
+        })?;
+
+        rows.into_iter()
+            .map(|row| self.row_to_dict(py, row))
+            .collect()
+    }
+
     /// Decodes one CCSDS packet, header included.
     #[pyo3(signature = (data, *, root = None, raw = false, include_alarms = false))]
     fn decode(
@@ -413,14 +473,15 @@ fn decode_tm_frame_rows(
     for frame in data.chunks_exact(config.frame_length) {
         reassembler
             .push_frame_with(frame, |pkt_bytes| {
-                if decode_err.is_some() {
-                    return;
-                }
-                match decoder.decode(pkt_bytes) {
-                    Ok(packet) => rows.push(row_from_packet(&packet, raw, include_alarms)),
-                    Err(DecodeError::UnrecognizedPacket { .. }) if skip_unrecognized => {}
-                    Err(error) => decode_err = Some(decode_error(error)),
-                }
+                handle_frame_packet(
+                    decoder,
+                    pkt_bytes,
+                    raw,
+                    skip_unrecognized,
+                    include_alarms,
+                    &mut rows,
+                    &mut decode_err,
+                );
             })
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
 
@@ -430,6 +491,61 @@ fn decode_tm_frame_rows(
     }
 
     Ok(rows)
+}
+
+/// Reassembles CCSDS 732.0-B-4 AOS Transfer Frames and decodes each extracted Space Packet.
+fn decode_aos_frame_rows(
+    decoder: &Decoder<'_>,
+    data: &[u8],
+    config: AosFrameConfig,
+    raw: bool,
+    skip_unrecognized: bool,
+    include_alarms: bool,
+) -> PyResult<Vec<DecodedRow>> {
+    let mut rows = Vec::new();
+    let mut reassembler = AosFrameReassembler::new(config);
+    let mut decode_err: Option<PyErr> = None;
+
+    for frame in data.chunks_exact(config.frame_length) {
+        reassembler
+            .push_frame_with(frame, |pkt_bytes| {
+                handle_frame_packet(
+                    decoder,
+                    pkt_bytes,
+                    raw,
+                    skip_unrecognized,
+                    include_alarms,
+                    &mut rows,
+                    &mut decode_err,
+                );
+            })
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+
+        if let Some(err) = decode_err.take() {
+            return Err(err);
+        }
+    }
+
+    Ok(rows)
+}
+
+fn handle_frame_packet(
+    decoder: &Decoder<'_>,
+    pkt_bytes: &[u8],
+    raw: bool,
+    skip_unrecognized: bool,
+    include_alarms: bool,
+    rows: &mut Vec<DecodedRow>,
+    decode_err: &mut Option<PyErr>,
+) {
+    if decode_err.is_some() {
+        return;
+    }
+    match decoder.decode(pkt_bytes) {
+        Ok(packet) => rows.push(row_from_packet(&packet, raw, include_alarms)),
+        Err(DecodeError::UnrecognizedPacket { .. }) if skip_unrecognized => {}
+        Err(error) => *decode_err = Some(decode_error(error)),
+    }
 }
 
 fn row_from_packet(

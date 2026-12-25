@@ -19,6 +19,7 @@ use std::time::Instant;
 use clap::{Parser, Subcommand};
 use xtce_model::XtceDb;
 
+mod cfdp;
 mod compile;
 mod decode;
 mod diff;
@@ -383,6 +384,12 @@ enum Command {
         out: Option<PathBuf>,
     },
 
+    /// Send, receive, and inspect CCSDS 727.0-B-5 CFDP Class 1 PDU streams.
+    Cfdp {
+        #[command(subcommand)]
+        action: cfdp::CfdpCommand,
+    },
+
     /// Start the XTCE 1.2 Language Server Protocol (LSP) JSON-RPC server over stdio.
     Lsp,
 }
@@ -578,6 +585,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             input: &input,
             out: out.as_deref(),
         }),
+        Command::Cfdp { action } => cfdp::run(&action),
         Command::Lsp => lsp::run_stdio(),
     }
 }
