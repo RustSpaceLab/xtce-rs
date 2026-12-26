@@ -700,20 +700,21 @@ fn read_exact_or_eof<R: Read>(
             break;
         };
         match source.read(slice) {
-            Ok(0) => {
-                if read == 0 {
-                    return Ok(false);
-                }
-                return Err(format!(
-                    "truncated {label} transfer frame: expected {} byte(s), got {read}",
-                    buf.len()
-                )
-                .into());
-            }
+            Ok(0) => break,
             Ok(n) => read += n,
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
             Err(err) => return Err(err.into()),
         }
+    }
+    if !buf.is_empty() && read == 0 {
+        return Ok(false);
+    }
+    if read < buf.len() {
+        return Err(format!(
+            "truncated {label} transfer frame: expected {} byte(s), got {read}",
+            buf.len()
+        )
+        .into());
     }
     Ok(true)
 }
@@ -731,17 +732,18 @@ fn read_exact_required<R: Read>(
             break;
         };
         match source.read(slice) {
-            Ok(0) => {
-                return Err(format!(
-                    "truncated {label} transfer frame: expected {total_expected} byte(s), got {}",
-                    already_read + read
-                )
-                .into());
-            }
+            Ok(0) => break,
             Ok(n) => read += n,
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
             Err(err) => return Err(err.into()),
         }
+    }
+    if read < buf.len() {
+        return Err(format!(
+            "truncated {label} transfer frame: expected {total_expected} byte(s), got {}",
+            already_read + read
+        )
+        .into());
     }
     Ok(())
 }
