@@ -28,6 +28,7 @@
 
 pub mod ccsds_link;
 pub mod cfdp;
+pub mod coding;
 pub mod cop1;
 pub mod crc;
 pub mod hil;
@@ -46,6 +47,11 @@ pub use cfdp::{
     AckPdu, CFDP_FIXED_HEADER_LEN, CFDP_MAX_HEADER_LEN, CFDP_MIN_HEADER_LEN, CFDP_VERSION,
     CfdpConditionCode, CfdpDirection, CfdpDirective, CfdpError, CfdpHeader, CfdpMode, CfdpPduType,
     CfdpReceiver, EofPdu, FileDataPdu, FinishedPdu, MetadataPdu, NakPdu, cfdp_checksum,
+};
+pub use coding::{
+    CADU_ASM, CADU_RS255_LEN, CodingError, RS_FCR, RS_K, RS_N, RS_PARITY_LEN, RS_T,
+    ccsds_randomize_in_place, decode_cadu_rs255_223, encode_cadu_rs255_223, find_cadu_asm,
+    rs255_223_decode, rs255_223_encode,
 };
 pub use cop1::{Cop1Error, Farm1Decision, Farm1State, Fop1Action, Fop1State};
 pub use crc::{crc16_ccitt, verify_crc16_ccitt};
