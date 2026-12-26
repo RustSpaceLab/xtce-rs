@@ -46,3 +46,31 @@ path = "fuzz_targets/fuzz_pus_cltu.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "sdls_parse"
+path = "fuzz_targets/sdls_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cfdp_parse"
+path = "fuzz_targets/cfdp_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "aos_frame"
+path = "fuzz_targets/aos_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "uslp_frame"
+path = "fuzz_targets/uslp_frame.rs"
+test = false
+doc = false
+bench = false
