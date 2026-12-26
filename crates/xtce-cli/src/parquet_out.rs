@@ -753,6 +753,11 @@ mod tests {
             aos_ocf: false,
             aos_fecf: false,
             aos_vcid: None,
+            uslp: false,
+            uslp_insert_zone: 0,
+            uslp_fecf: false,
+            uslp_vcid: None,
+            uslp_map_id: None,
         })
         .expect("decodes JPSS downlink to parquet");
 

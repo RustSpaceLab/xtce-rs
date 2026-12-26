@@ -138,6 +138,35 @@ enum Command {
             value_parser = clap::value_parser!(u8).range(0..=63)
         )]
         aos_vcid: Option<u8>,
+
+        /// Read CCSDS 732.1-B-2 USLP Transfer Frames and reassemble the embedded Space Packets
+        /// before decoding.
+        #[arg(long = "uslp", default_value_t = false)]
+        uslp: bool,
+
+        /// Fixed byte length of the optional USLP Insert Zone after the Primary Header.
+        #[arg(long = "uslp-insert-zone", value_name = "BYTES", default_value_t = 0)]
+        uslp_insert_zone: usize,
+
+        /// Verify trailing 2-byte FECF CRC-16-CCITT on each USLP Transfer Frame.
+        #[arg(long = "uslp-fecf", default_value_t = false)]
+        uslp_fecf: bool,
+
+        /// Filter USLP Transfer Frames to a single Virtual Channel ID (0-63).
+        #[arg(
+            long = "uslp-vcid",
+            value_name = "VCID",
+            value_parser = clap::value_parser!(u8).range(0..=63)
+        )]
+        uslp_vcid: Option<u8>,
+
+        /// Filter USLP Transfer Frames to a single MAP ID (0-15).
+        #[arg(
+            long = "uslp-map-id",
+            value_name = "MAP_ID",
+            value_parser = clap::value_parser!(u8).range(0..=15)
+        )]
+        uslp_map_id: Option<u8>,
     },
 
     /// Compile a definition into a static Rust decoder.
@@ -446,6 +475,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             aos_ocf,
             aos_fecf,
             aos_vcid,
+            uslp,
+            uslp_insert_zone,
+            uslp_fecf,
+            uslp_vcid,
+            uslp_map_id,
         } => decode::run(&decode::Options {
             definition: &definition,
             packets: &packets,
@@ -465,6 +499,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             aos_ocf,
             aos_fecf,
             aos_vcid,
+            uslp,
+            uslp_insert_zone,
+            uslp_fecf,
+            uslp_vcid,
+            uslp_map_id,
         }),
         Command::Codegen {
             definition,
