@@ -36,6 +36,7 @@ use xtce_decode::tm_frame::{
 };
 use xtce_decode::{DecodeError, Decoder, PacketIter, SpacePacketBytes};
 use xtce_model::{AlarmLevel, TypeKind, XtceDb};
+use xtce_pus::cop1::{Cop1Error, Farm1Decision, Farm1State, Fop1Action, Fop1State};
 use xtce_pus::{
     AckFlags, BCH_CODEBLOCK_LEN, BCH_DATA_LEN, CFDP_VERSION, CLTU_START_SEQ, CLTU_TAIL_SEQ,
     CfdpConditionCode, CfdpDirection, CfdpError, CfdpHeader, CfdpMode, CfdpPduType, CfdpReceiver,
@@ -344,6 +345,40 @@ pub extern "C" fn wasm_generate_tm_frames(
     corrupt_frame_idx: i32,
 ) -> i32 {
     match generate_tm_frames(
+        scenario_id,
+        packet_count,
+        frame_len,
+        vcid,
+        corrupt_frame_idx,
+    ) {
+        Ok(bytes) => {
+            store_result(bytes);
+            0
+        }
+        Err(err) => store_json_error(&err),
+    }
+}
+
+/// Generates fixed-length CCSDS 732.0-B-4 AOS Transfer Frames (`M_PDU` service) packing and
+/// fragmenting the deterministic ECSS PUS-C telemetry stream (`scenario_id`) directly in
+/// WebAssembly memory and stores the raw concatenated frames in the result buffer.
+///
+/// Each frame carries a 6-byte Primary Header (`version = 1`, 8-bit masked `scid = 0x0123`,
+/// `vcid <= 63`), a 4-byte Insert Zone (`[0xA0, 0x50, 0x00, vc_fc]`), a 2-byte `M_PDU` header
+/// with exact 11-bit First Header Pointer, a 4-byte OCF containing a nominal COP-1 [`Clcw`], and
+/// a 2-byte CRC-16-CCITT FECF. Pass `corrupt_frame_idx >= 0` to flip the final byte of that
+/// 0-based frame index for deterministic FECF error testing.
+///
+/// Returns `0` on success, or `1` with a JSON error payload for invalid arguments.
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_generate_aos_frames(
+    scenario_id: u32,
+    packet_count: usize,
+    frame_len: usize,
+    vcid: u8,
+    corrupt_frame_idx: i32,
+) -> i32 {
+    match generate_aos_frames(
         scenario_id,
         packet_count,
         frame_len,
@@ -1540,6 +1575,178 @@ pub fn generate_tm_frames(
     Ok(out)
 }
 
+/// Generates fixed-length CCSDS 732.0-B-4 AOS Transfer Frames (`M_PDU` service) packing and
+/// fragmenting a deterministic ECSS PUS-C telemetry stream (`scenario_id`).
+///
+/// Each frame contains:
+/// * a 6-byte AOS Primary Header (`version = 1`, `scid = 0x0123 & 0x00FF`, `vcid`, 24-bit
+///   incrementing `vc_fc`, signaling byte `0x00`),
+/// * a 4-byte Insert Zone (`[0xA0, 0x50, 0x00, vc_fc & 0xFF]`),
+/// * a 2-byte `M_PDU` Header carrying the exact 11-bit First Header Pointer,
+/// * a fixed-length Packet Zone (with a trailing CCSDS Idle Packet of `APID = 0x07FF` when at
+///   least 7 bytes remain in the final frame, or `0x00` padding when fewer than 7 bytes remain),
+/// * a 4-byte Operational Control Field carrying a nominal COP-1 [`Clcw`], and
+/// * a 2-byte big-endian CRC-16-CCITT FECF.
+///
+/// When `corrupt_frame_idx >= 0`, the final byte of that 0-based frame index is XOR-flipped
+/// with `0xFF` so downstream decoders flag an FECF mismatch.
+///
+/// # Errors
+///
+/// Returns an error string if `vcid > 63` or `frame_len` is outside `22..=2048`, or if CLCW
+/// encoding fails.
+pub fn generate_aos_frames(
+    scenario_id: u32,
+    packet_count: usize,
+    frame_len: usize,
+    vcid: u8,
+    corrupt_frame_idx: i32,
+) -> Result<Vec<u8>, String> {
+    const SCID: u16 = 0x0123;
+    const DEFAULT_SEED: u64 = 42;
+    const INSERT_ZONE_LEN: usize = 4;
+    const OVERHEAD_LEN: usize =
+        AOS_PRIMARY_HEADER_LEN + INSERT_ZONE_LEN + AOS_MPDU_HEADER_LEN + AOS_OCF_LEN + AOS_FECF_LEN;
+
+    if vcid > AOS_MAX_VCID {
+        return Err(format!(
+            "invalid AOS VCID {vcid} (expected 0..={AOS_MAX_VCID})"
+        ));
+    }
+    if !(22..=2048).contains(&frame_len) {
+        return Err(format!(
+            "invalid AOS frame length {frame_len} (expected 22..=2048)"
+        ));
+    }
+
+    let count = packet_count.clamp(1, 5_000);
+    let packet_zone_len = frame_len - OVERHEAD_LEN;
+    let raw_stream = generate_pus_stream_bytes(scenario_id, count, DEFAULT_SEED);
+
+    let mut pkt_starts = Vec::with_capacity(count);
+    let mut offset = 0usize;
+    for framed_res in PacketIter::new(&raw_stream, 0) {
+        let Ok(framed) = framed_res else {
+            break;
+        };
+        pkt_starts.push(offset);
+        offset += framed.bytes().len();
+    }
+
+    let frame_count = raw_stream.len().div_ceil(packet_zone_len).max(1);
+    let mut out = Vec::with_capacity(frame_count * frame_len);
+    let mut start_cursor = 0usize;
+    let word0 = (1u16 << 14) | ((SCID & 0x00FF) << 6) | u16::from(vcid & AOS_MAX_VCID);
+    let mut clcw = Clcw {
+        control_word_type: 0,
+        clcw_version: 0,
+        status_field: 0,
+        cop_in_effect: 1,
+        virtual_channel_id: vcid,
+        rsvd_spare: 0,
+        no_rf_available: false,
+        no_bit_lock: false,
+        lockout: false,
+        wait: false,
+        retransmit: false,
+        farm_b_counter: 0,
+        report_value: 0,
+    };
+
+    for frame_idx in 0..frame_count {
+        let data_start = frame_idx * packet_zone_len;
+        let data_end = (data_start + packet_zone_len).min(raw_stream.len());
+        let used = data_end - data_start;
+        let remaining = packet_zone_len - used;
+
+        while start_cursor < pkt_starts.len() && pkt_starts[start_cursor] < data_start {
+            start_cursor += 1;
+        }
+
+        let fhp = if start_cursor < pkt_starts.len() && pkt_starts[start_cursor] < data_end {
+            (pkt_starts[start_cursor] - data_start) as u16
+        } else if frame_idx + 1 == frame_count && remaining > 0 {
+            used as u16
+        } else {
+            FHP_NO_HEADER
+        };
+
+        let vc_fc = (frame_idx & 0xFF) as u8;
+        clcw.report_value = vc_fc;
+        write_aos_frame(
+            &mut out,
+            word0,
+            frame_idx,
+            vc_fc,
+            fhp,
+            &raw_stream[data_start..data_end],
+            remaining,
+            &clcw,
+        )?;
+
+        if corrupt_frame_idx >= 0 && (corrupt_frame_idx as usize) == frame_idx {
+            if let Some(last) = out.last_mut() {
+                *last ^= 0xFF;
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_aos_frame(
+    out: &mut Vec<u8>,
+    word0: u16,
+    frame_idx: usize,
+    vc_fc: u8,
+    fhp: u16,
+    payload: &[u8],
+    remaining: usize,
+    clcw: &Clcw,
+) -> Result<(), String> {
+    let frame_byte_start = out.len();
+    let fc_bytes = (frame_idx as u32).to_be_bytes();
+
+    // 6-byte AOS Primary Header
+    out.extend_from_slice(&word0.to_be_bytes());
+    out.push(fc_bytes[1]);
+    out.push(fc_bytes[2]);
+    out.push(fc_bytes[3]);
+    out.push(0x00);
+
+    // 4-byte Insert Zone
+    out.extend_from_slice(&[0xA0, 0x50, 0x00, vc_fc]);
+
+    // 2-byte M_PDU Header (11-bit First Header Pointer)
+    out.extend_from_slice(&(fhp & 0x07FF).to_be_bytes());
+
+    // Packet Zone
+    out.extend_from_slice(payload);
+    if remaining >= 7 {
+        let idle_data_len = (remaining - 7) as u16;
+        out.extend_from_slice(&IDLE_PACKET_APID.to_be_bytes());
+        out.extend_from_slice(&0xC000u16.to_be_bytes());
+        out.extend_from_slice(&idle_data_len.to_be_bytes());
+        out.resize(out.len() + remaining - 6, 0x00);
+    } else if remaining > 0 {
+        out.resize(out.len() + remaining, 0x00);
+    }
+
+    // 4-byte OCF carrying nominal COP-1 CLCW
+    let ocf = clcw.encode().map_err(clcw_err_to_string)?;
+    out.extend_from_slice(&ocf);
+
+    // 2-byte CRC-16-CCITT FECF
+    let crc = crc16_ccitt(&out[frame_byte_start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+    Ok(())
+}
+
+fn clcw_err_to_string(err: xtce_pus::LinkError) -> String {
+    format!("CLCW encode error: {err}")
+}
+
 /// Wraps a PUS-C telecommand payload in a CCSDS 232.0-B-4 TC Transfer Frame (with FECF) and a
 /// CCSDS 231.0-B-4 CLTU, verifies round-trip decoding via [`decode_cltu`], encodes a nominal
 /// COP-1 [`Clcw`], and formats the result as JSON.
@@ -2131,6 +2338,365 @@ fn apply_sdls_with_seq(
         secured_len = tx_sa.apply_security(aad, payload, secured_buf)?;
     }
     Ok(secured_len)
+}
+
+/// Simulates a 5-frame Ground **FOP-1** ↔ Spacecraft **FARM-1** CCSDS 232.1-B-2 COP-1 session
+/// (`vcid = 1`, `PW = NW = 10`, `K = 5`, `retransmit_limit = 3`) in WebAssembly memory and writes
+/// the JSON report into the result buffer.
+///
+/// * `loss_frame_idx < 0` and `force_lockout == 0`: nominal delivery (`"NOMINAL_OK"`).
+/// * `loss_frame_idx >= 0` (clamped into `0..5`) and `force_lockout == 0`: drops that TC frame
+///   once in flight and recovers via Go-Back-N retransmission (`"RECOVERED_VIA_GOBACKN"`).
+/// * `force_lockout != 0`: delivers frames `0..=1`, injects out-of-window `N(S) = 50` to trigger
+///   FARM-1 lockout, recovers via Type-BC `Unlock`, and delivers the remaining frames cleanly
+///   (`"RECOVERED_FROM_LOCKOUT"`).
+///
+/// Returns `0` on success, or `1` with a JSON error payload on unexpected failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_simulate_cop1_link(loss_frame_idx: i32, force_lockout: u32) -> i32 {
+    match simulate_cop1_link_to_json(loss_frame_idx, force_lockout != 0) {
+        Ok(json) => {
+            store_result(json.into_bytes());
+            0
+        }
+        Err(err) => store_json_error(&err),
+    }
+}
+
+/// Pure-Rust helper backing [`wasm_simulate_cop1_link`].
+///
+/// # Errors
+///
+/// Returns an error string if the COP-1 state machine or CLCW encoding fails unexpectedly.
+pub fn simulate_cop1_link_to_json(
+    loss_frame_idx: i32,
+    force_lockout: bool,
+) -> Result<String, String> {
+    const COP1_FRAME_COUNT: usize = 5;
+    const COP1_VCID: u8 = 1;
+    const COP1_POS_WINDOW: u8 = 10;
+    const COP1_NEG_WINDOW: u8 = 10;
+    const COP1_SLIDING_WINDOW_K: u8 = 5;
+    const COP1_RETRANSMIT_LIMIT: u8 = 3;
+
+    let mut fop: Fop1State<8> = Fop1State::new(COP1_SLIDING_WINDOW_K, COP1_RETRANSMIT_LIMIT);
+    let mut farm =
+        Farm1State::new(COP1_VCID, COP1_POS_WINDOW, COP1_NEG_WINDOW).map_err(cop1_err_to_string)?;
+
+    let mut events = String::with_capacity(640);
+    events.push('[');
+    let mut first_event = true;
+    let mut retransmissions: u32 = 0;
+    let mut lockout_triggered = false;
+
+    let status = if force_lockout {
+        run_cop1_lockout_scenario(
+            &mut fop,
+            &mut farm,
+            COP1_FRAME_COUNT,
+            &mut lockout_triggered,
+            &mut events,
+            &mut first_event,
+        )?;
+        "RECOVERED_FROM_LOCKOUT"
+    } else if loss_frame_idx >= 0 {
+        let drop_idx = (loss_frame_idx as usize).min(COP1_FRAME_COUNT - 1);
+        run_cop1_loss_scenario(
+            &mut fop,
+            &mut farm,
+            COP1_FRAME_COUNT,
+            drop_idx,
+            &mut retransmissions,
+            &mut events,
+            &mut first_event,
+        )?;
+        "RECOVERED_VIA_GOBACKN"
+    } else {
+        run_cop1_nominal_scenario(
+            &mut fop,
+            &mut farm,
+            COP1_FRAME_COUNT,
+            &mut events,
+            &mut first_event,
+        )?;
+        "NOMINAL_OK"
+    };
+    events.push(']');
+
+    let final_vr = farm.v_r();
+    let final_clcw = farm.build_clcw();
+    let final_clcw_bytes = final_clcw.encode().map_err(clcw_err_to_string)?;
+
+    let mut out = String::with_capacity(events.len() + 192);
+    let _ = write!(
+        out,
+        "{{\"ok\":true,\"status\":\"{status}\",\"frames_sent\":{COP1_FRAME_COUNT},\"retransmissions\":{retransmissions},\"final_vr\":{final_vr},\"final_clcw_hex\":\""
+    );
+    write_hex_into(&final_clcw_bytes, &mut out);
+    let _ = write!(
+        out,
+        "\",\"lockout_triggered\":{lockout_triggered},\"events\":{events}}}"
+    );
+    Ok(out)
+}
+
+fn cop1_err_to_string(err: Cop1Error) -> String {
+    err.to_string()
+}
+
+fn push_cop1_event(events: &mut String, first: &mut bool, args: std::fmt::Arguments<'_>) {
+    if !*first {
+        events.push(',');
+    }
+    *first = false;
+    events.push('"');
+    let _ = write!(JsonEscapingWriter(events), "{args}");
+    events.push('"');
+}
+
+fn log_farm1_decision(
+    events: &mut String,
+    first: &mut bool,
+    prefix: &str,
+    ns: u8,
+    decision: Farm1Decision,
+) {
+    match decision {
+        Farm1Decision::Accepted { new_vr } => push_cop1_event(
+            events,
+            first,
+            format_args!("{prefix} N(S)={ns} -> FARM-1 Accepted, V(R)={new_vr}"),
+        ),
+        Farm1Decision::RetransmitRequested {
+            expected_vr,
+            received_ns,
+        } => push_cop1_event(
+            events,
+            first,
+            format_args!(
+                "{prefix} N(S)={received_ns} -> FARM-1 RetransmitRequested (expected V(R)={expected_vr})"
+            ),
+        ),
+        Farm1Decision::DuplicateDiscarded {
+            expected_vr,
+            received_ns,
+        } => push_cop1_event(
+            events,
+            first,
+            format_args!(
+                "{prefix} N(S)={received_ns} -> FARM-1 DuplicateDiscarded (V(R)={expected_vr})"
+            ),
+        ),
+        Farm1Decision::LockoutEntered {
+            expected_vr,
+            received_ns,
+        } => push_cop1_event(
+            events,
+            first,
+            format_args!(
+                "{prefix} N(S)={received_ns} -> FARM-1 LockoutEntered (expected V(R)={expected_vr})"
+            ),
+        ),
+        Farm1Decision::LockedOut { expected_vr } => push_cop1_event(
+            events,
+            first,
+            format_args!("{prefix} N(S)={ns} -> FARM-1 LockedOut (V(R)={expected_vr})"),
+        ),
+    }
+}
+
+fn log_final_clcw_ack(
+    fop: &mut Fop1State<8>,
+    farm: &Farm1State,
+    events: &mut String,
+    first: &mut bool,
+) {
+    let clcw = farm.build_clcw();
+    let action = fop.process_clcw(&clcw);
+    match action {
+        Fop1Action::Acknowledged { count, nn_r } => push_cop1_event(
+            events,
+            first,
+            format_args!(
+                "CLCW report_value={} retransmit={} lockout={} -> FOP-1 Acknowledged count={count} NN(R)={nn_r}",
+                clcw.report_value, clcw.retransmit, clcw.lockout
+            ),
+        ),
+        Fop1Action::Idle => push_cop1_event(
+            events,
+            first,
+            format_args!(
+                "CLCW report_value={} retransmit={} lockout={} -> FOP-1 Idle",
+                clcw.report_value, clcw.retransmit, clcw.lockout
+            ),
+        ),
+        Fop1Action::RetransmitFrom {
+            start_seq,
+            count,
+            attempt,
+        } => push_cop1_event(
+            events,
+            first,
+            format_args!(
+                "CLCW report_value={} -> FOP-1 RetransmitFrom start={start_seq} count={count} attempt={attempt}",
+                clcw.report_value
+            ),
+        ),
+        Fop1Action::LockoutDetected { report_value } => push_cop1_event(
+            events,
+            first,
+            format_args!("CLCW report_value={report_value} -> FOP-1 LockoutDetected"),
+        ),
+        Fop1Action::RetransmitLimitExceeded {
+            start_seq,
+            attempts,
+        } => push_cop1_event(
+            events,
+            first,
+            format_args!(
+                "CLCW report_value={} -> FOP-1 RetransmitLimitExceeded start={start_seq} attempts={attempts}",
+                clcw.report_value
+            ),
+        ),
+    }
+}
+
+fn run_cop1_nominal_scenario(
+    fop: &mut Fop1State<8>,
+    farm: &mut Farm1State,
+    frame_count: usize,
+    events: &mut String,
+    first: &mut bool,
+) -> Result<(), String> {
+    for _ in 0..frame_count {
+        let ns = fop.send_ad_frame().map_err(cop1_err_to_string)?;
+        let decision = farm.accept_ad_frame(ns);
+        log_farm1_decision(events, first, "TX AD", ns, decision);
+    }
+    log_final_clcw_ack(fop, farm, events, first);
+    Ok(())
+}
+
+fn run_cop1_loss_scenario(
+    fop: &mut Fop1State<8>,
+    farm: &mut Farm1State,
+    frame_count: usize,
+    drop_idx: usize,
+    retransmissions: &mut u32,
+    events: &mut String,
+    first: &mut bool,
+) -> Result<(), String> {
+    for idx in 0..frame_count {
+        let ns = fop.send_ad_frame().map_err(cop1_err_to_string)?;
+        if idx == drop_idx {
+            push_cop1_event(events, first, format_args!("TX AD N(S)={ns} -> DROPPED"));
+            continue;
+        }
+        let decision = farm.accept_ad_frame(ns);
+        log_farm1_decision(events, first, "TX AD", ns, decision);
+    }
+
+    let clcw = farm.build_clcw();
+    let (start_seq, count) = match fop.process_clcw(&clcw) {
+        Fop1Action::RetransmitFrom {
+            start_seq,
+            count,
+            attempt,
+        } => {
+            push_cop1_event(
+                events,
+                first,
+                format_args!(
+                    "CLCW report_value={} retransmit={} -> FOP-1 RetransmitFrom start={start_seq} count={count} attempt={attempt}",
+                    clcw.report_value, clcw.retransmit
+                ),
+            );
+            (start_seq, count)
+        }
+        Fop1Action::Acknowledged { count, nn_r } if fop.queued_len() > 0 => {
+            let pending = fop.queued_len() as u8;
+            push_cop1_event(
+                events,
+                first,
+                format_args!(
+                    "CLCW report_value={} -> FOP-1 Acknowledged count={count} NN(R)={nn_r}, timeout Go-Back-N from N(S)={nn_r}",
+                    clcw.report_value
+                ),
+            );
+            (nn_r, pending)
+        }
+        _ => (0, 0),
+    };
+
+    for offset in 0..count {
+        let seq = start_seq.wrapping_add(offset);
+        *retransmissions = retransmissions.saturating_add(1);
+        let decision = farm.accept_ad_frame(seq);
+        log_farm1_decision(events, first, "RETX AD", seq, decision);
+    }
+
+    log_final_clcw_ack(fop, farm, events, first);
+    Ok(())
+}
+
+fn run_cop1_lockout_scenario(
+    fop: &mut Fop1State<8>,
+    farm: &mut Farm1State,
+    frame_count: usize,
+    lockout_triggered: &mut bool,
+    events: &mut String,
+    first: &mut bool,
+) -> Result<(), String> {
+    const COP1_LOCKOUT_BAD_NS: u8 = 50;
+    const INITIAL_DELIVERED: usize = 2;
+
+    for _ in 0..INITIAL_DELIVERED {
+        let ns = fop.send_ad_frame().map_err(cop1_err_to_string)?;
+        let decision = farm.accept_ad_frame(ns);
+        log_farm1_decision(events, first, "TX AD", ns, decision);
+    }
+
+    let bad_decision = farm.accept_ad_frame(COP1_LOCKOUT_BAD_NS);
+    if matches!(bad_decision, Farm1Decision::LockoutEntered { .. }) {
+        *lockout_triggered = true;
+    }
+    log_farm1_decision(
+        events,
+        first,
+        "INJECT OOW",
+        COP1_LOCKOUT_BAD_NS,
+        bad_decision,
+    );
+
+    let lockout_clcw = farm.build_clcw();
+    if let Fop1Action::LockoutDetected { report_value } = fop.process_clcw(&lockout_clcw) {
+        push_cop1_event(
+            events,
+            first,
+            format_args!("CLCW lockout=true report_value={report_value} -> FOP-1 LockoutDetected"),
+        );
+        farm.accept_bc_unlock();
+        let unlocked_clcw = farm.build_clcw();
+        fop.apply_unlock_complete(unlocked_clcw.report_value);
+        push_cop1_event(
+            events,
+            first,
+            format_args!(
+                "TX BC Unlock -> FARM-1 unlocked (FARM-B={}), FOP-1 resynced to V(S)=NN(R)={}",
+                farm.farm_b_counter(),
+                unlocked_clcw.report_value
+            ),
+        );
+    }
+
+    for _ in INITIAL_DELIVERED..frame_count {
+        let ns = fop.send_ad_frame().map_err(cop1_err_to_string)?;
+        let decision = farm.accept_ad_frame(ns);
+        log_farm1_decision(events, first, "TX AD", ns, decision);
+    }
+
+    log_final_clcw_ack(fop, farm, events, first);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2797,5 +3363,189 @@ mod tests {
             wasm_decode_aos_frames(std::ptr::null(), 0, std::ptr::null(), 0, 27, 4, 1, 1, -1, 0)
         };
         assert_eq!(rc_err, 1);
+    }
+
+    #[test]
+    fn simulate_cop1_link_nominal_gobackn_and_lockout_recovery() {
+        // 1. Nominal delivery (loss_frame_idx < 0, force_lockout = false).
+        let nominal = simulate_cop1_link_to_json(-1, false).expect("nominal COP-1 session");
+        assert!(nominal.contains("\"ok\":true"), "got: {nominal}");
+        assert!(
+            nominal.contains("\"status\":\"NOMINAL_OK\""),
+            "got: {nominal}"
+        );
+        assert!(nominal.contains("\"frames_sent\":5"), "got: {nominal}");
+        assert!(nominal.contains("\"retransmissions\":0"), "got: {nominal}");
+        assert!(nominal.contains("\"final_vr\":5"), "got: {nominal}");
+        assert!(
+            nominal.contains("\"lockout_triggered\":false"),
+            "got: {nominal}"
+        );
+        assert!(nominal.contains("\"events\":["), "got: {nominal}");
+
+        // 2. Dropped frame -> Go-Back-N recovery (middle frame, first frame, last frame, clamped).
+        for drop_idx in [0, 2, 4, 99] {
+            let recovered =
+                simulate_cop1_link_to_json(drop_idx, false).expect("Go-Back-N COP-1 recovery");
+            assert!(
+                recovered.contains("\"status\":\"RECOVERED_VIA_GOBACKN\""),
+                "drop_idx={drop_idx}, got: {recovered}"
+            );
+            assert!(
+                recovered.contains("\"frames_sent\":5"),
+                "drop_idx={drop_idx}, got: {recovered}"
+            );
+            assert!(
+                recovered.contains("\"final_vr\":5"),
+                "drop_idx={drop_idx}, got: {recovered}"
+            );
+            assert!(
+                !recovered.contains("\"retransmissions\":0"),
+                "drop_idx={drop_idx}, expected retransmissions >= 1, got: {recovered}"
+            );
+            assert!(
+                recovered.contains("\"lockout_triggered\":false"),
+                "drop_idx={drop_idx}, got: {recovered}"
+            );
+        }
+        let drop_mid = simulate_cop1_link_to_json(2, false).expect("drop frame 2");
+        assert!(drop_mid.contains("RetransmitFrom"), "got: {drop_mid}");
+
+        // 3. Forced lockout -> Type-BC Unlock recovery.
+        let lockout = simulate_cop1_link_to_json(-1, true).expect("COP-1 lockout recovery");
+        assert!(
+            lockout.contains("\"status\":\"RECOVERED_FROM_LOCKOUT\""),
+            "got: {lockout}"
+        );
+        assert!(lockout.contains("\"final_vr\":5"), "got: {lockout}");
+        assert!(
+            lockout.contains("\"lockout_triggered\":true"),
+            "got: {lockout}"
+        );
+        assert!(lockout.contains("LockoutEntered"), "got: {lockout}");
+        assert!(lockout.contains("LockoutDetected"), "got: {lockout}");
+        assert!(lockout.contains("TX BC Unlock"), "got: {lockout}");
+
+        // 4. Verify final_clcw_hex decodes cleanly back to a 4-byte CLCW.
+        let hex_key = "\"final_clcw_hex\":\"";
+        let start = nominal.find(hex_key).expect("clcw hex key") + hex_key.len();
+        let hex = &nominal[start..start + 8];
+        let clcw_bytes = [
+            u8::from_str_radix(&hex[0..2], 16).expect("byte 0"),
+            u8::from_str_radix(&hex[2..4], 16).expect("byte 1"),
+            u8::from_str_radix(&hex[4..6], 16).expect("byte 2"),
+            u8::from_str_radix(&hex[6..8], 16).expect("byte 3"),
+        ];
+        let parsed_clcw = Clcw::parse(clcw_bytes).expect("valid CLCW");
+        assert_eq!(parsed_clcw.virtual_channel_id, 1);
+        assert_eq!(parsed_clcw.report_value, 5);
+        assert!(!parsed_clcw.lockout);
+        assert!(!parsed_clcw.retransmit);
+
+        // 5. Exercise C-ABI export `wasm_simulate_cop1_link`.
+        assert_eq!(wasm_simulate_cop1_link(-1, 0), 0);
+        // SAFETY: `wasm_result_ptr` / `wasm_result_len` point to the thread-local result buffer.
+        let abi_nom = unsafe {
+            std::str::from_utf8(std::slice::from_raw_parts(
+                wasm_result_ptr(),
+                wasm_result_len(),
+            ))
+            .expect("valid UTF-8 JSON")
+        };
+        assert!(abi_nom.contains("\"status\":\"NOMINAL_OK\""));
+
+        assert_eq!(wasm_simulate_cop1_link(1, 0), 0);
+        // SAFETY: `wasm_result_ptr` / `wasm_result_len` point to the thread-local result buffer.
+        let abi_gbn = unsafe {
+            std::str::from_utf8(std::slice::from_raw_parts(
+                wasm_result_ptr(),
+                wasm_result_len(),
+            ))
+            .expect("valid UTF-8 JSON")
+        };
+        assert!(abi_gbn.contains("\"status\":\"RECOVERED_VIA_GOBACKN\""));
+
+        assert_eq!(wasm_simulate_cop1_link(-1, 1), 0);
+        // SAFETY: `wasm_result_ptr` / `wasm_result_len` point to the thread-local result buffer.
+        let abi_lock = unsafe {
+            std::str::from_utf8(std::slice::from_raw_parts(
+                wasm_result_ptr(),
+                wasm_result_len(),
+            ))
+            .expect("valid UTF-8 JSON")
+        };
+        assert!(abi_lock.contains("\"status\":\"RECOVERED_FROM_LOCKOUT\""));
+    }
+
+    #[test]
+    fn generate_aos_frames_roundtrips_through_wasm_aos_decoder() {
+        let frames =
+            generate_aos_frames(1, 12, 64, 42, -1).expect("generates 12 packets in AOS frames");
+        assert_eq!(frames.len() % 64, 0);
+        assert!(frames.len() >= 128, "expected multiple AOS frames");
+
+        // Verify AOS primary header, 4-byte insert zone, and nominal 4-byte OCF CLCW.
+        let first_hdr = xtce_decode::aos_frame::AosFrameHeader::parse(&frames[..64])
+            .expect("valid AOS primary header");
+        assert_eq!(first_hdr.version, 1);
+        assert_eq!(first_hdr.spacecraft_id, 0x23);
+        assert_eq!(first_hdr.virtual_channel_id, 42);
+        assert_eq!(first_hdr.virtual_channel_frame_count, 0);
+        assert_eq!(&frames[6..10], &[0xA0, 0x50, 0x00, 0x00]);
+        let ocf: [u8; 4] = frames[64 - 6..64 - 2].try_into().expect("4-byte OCF");
+        let clcw = Clcw::parse(ocf).expect("valid CLCW");
+        assert_eq!(clcw.cop_in_effect, 1);
+        assert_eq!(clcw.virtual_channel_id, 42);
+        assert_eq!(clcw.report_value, 0);
+
+        let json = decode_aos_frames_to_json(ALARM_CCSDS_XML, &frames, 64, 4, true, true, -1, 100)
+            .expect("decodes generated AOS frames");
+        assert!(json.contains("\"fecf_errors\":0"), "got: {json}");
+        assert!(json.contains("\"frame_errors\":0"), "got: {json}");
+        assert!(json.contains("\"packets_reassembled\":12"), "got: {json}");
+        assert!(json.contains("\"trailing_bytes\":0"), "got: {json}");
+        assert!(json.contains("\"vcid_counts\":{\"42\":"), "got: {json}");
+
+        // Verify FECF corruption detection.
+        let corrupted =
+            generate_aos_frames(1, 12, 64, 42, 1).expect("generates AOS frames with frame 1 bad");
+        let corrupt_json =
+            decode_aos_frames_to_json(ALARM_CCSDS_XML, &corrupted, 64, 4, true, true, -1, 100)
+                .expect("reports FECF error");
+        assert!(
+            corrupt_json.contains("\"fecf_errors\":1"),
+            "got: {corrupt_json}"
+        );
+
+        // Verify round-trip across multiple frame lengths (covering short trailing padding).
+        for flen in [48usize, 50, 64, 70, 128] {
+            let varied = generate_aos_frames(0, 7, flen, 7, -1).expect("generates AOS frames");
+            let vjson =
+                decode_aos_frames_to_json(ALARM_CCSDS_XML, &varied, flen, 4, true, true, -1, 100)
+                    .expect("decodes varied AOS frame length");
+            assert!(
+                vjson.contains("\"fecf_errors\":0")
+                    && vjson.contains("\"frame_errors\":0")
+                    && vjson.contains("\"packets_reassembled\":7")
+                    && vjson.contains("\"trailing_bytes\":0"),
+                "flen={flen}, got: {vjson}"
+            );
+        }
+
+        // Reject invalid frame lengths and VCIDs (> 63).
+        assert!(generate_aos_frames(0, 4, 21, 0, -1).is_err());
+        assert!(generate_aos_frames(0, 4, 2049, 0, -1).is_err());
+        assert!(generate_aos_frames(0, 4, 64, 64, -1).is_err());
+
+        // Exercise C-ABI export `wasm_generate_aos_frames`.
+        assert_eq!(wasm_generate_aos_frames(0, 12, 64, 63, -1), 0);
+        // SAFETY: `wasm_result_ptr` / `wasm_result_len` point to the thread-local result buffer.
+        let abi_bytes = unsafe { std::slice::from_raw_parts(wasm_result_ptr(), wasm_result_len()) };
+        assert_eq!(abi_bytes.len() % 64, 0);
+        let abi_json =
+            decode_aos_frames_to_json(ALARM_CCSDS_XML, abi_bytes, 64, 4, true, true, 63, 100)
+                .expect("decodes C-ABI AOS frames");
+        assert!(abi_json.contains("\"packets_reassembled\":12"));
+        assert_eq!(wasm_generate_aos_frames(0, 12, 64, 64, -1), 1);
     }
 }
