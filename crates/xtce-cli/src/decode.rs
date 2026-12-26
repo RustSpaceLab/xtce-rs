@@ -689,6 +689,14 @@ fn skip_stream_bytes<R: Read>(
     Ok(true)
 }
 
+fn truncated_frame_error(
+    label: &str,
+    expected: usize,
+    actual: usize,
+) -> Box<dyn std::error::Error> {
+    format!("truncated {label} transfer frame: expected {expected} byte(s), got {actual}").into()
+}
+
 fn read_exact_or_eof<R: Read>(
     source: &mut R,
     buf: &mut [u8],
@@ -710,11 +718,7 @@ fn read_exact_or_eof<R: Read>(
         return Ok(false);
     }
     if read < buf.len() {
-        return Err(format!(
-            "truncated {label} transfer frame: expected {} byte(s), got {read}",
-            buf.len()
-        )
-        .into());
+        return Err(truncated_frame_error(label, buf.len(), read));
     }
     Ok(true)
 }
@@ -739,14 +743,15 @@ fn read_exact_required<R: Read>(
         }
     }
     if read < buf.len() {
-        return Err(format!(
-            "truncated {label} transfer frame: expected {total_expected} byte(s), got {}",
-            already_read + read
-        )
-        .into());
+        return Err(truncated_frame_error(
+            label,
+            total_expected,
+            already_read + read,
+        ));
     }
     Ok(())
 }
+
 fn read_next_frame<R: Read>(
     source: &mut R,
     skip_header_bytes: usize,
