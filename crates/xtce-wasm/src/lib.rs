@@ -34,8 +34,15 @@ use xtce_decode::tm_frame::{
     FHP_NO_HEADER, IDLE_PACKET_APID, TM_FECF_LEN, TM_OCF_LEN, TM_PRIMARY_HEADER_LEN, TmFrameConfig,
     TmFrameError, TmFrameReassembler,
 };
+use xtce_decode::uslp_frame::{
+    USLP_MAX_MAP_ID, USLP_MAX_VCID, USLP_MIN_PRIMARY_HEADER_LEN, UslpFrameConfig, UslpFrameError,
+    UslpFrameHeader, UslpFrameReassembler,
+};
 use xtce_decode::{DecodeError, Decoder, PacketIter, SpacePacketBytes};
 use xtce_model::{AlarmLevel, TypeKind, XtceDb};
+use xtce_pus::coding::{
+    CADU_RS255_LEN, CodingError, RS_K, RS_N, decode_cadu_rs255_223, encode_cadu_rs255_223,
+};
 use xtce_pus::cop1::{Cop1Error, Farm1Decision, Farm1State, Fop1Action, Fop1State};
 use xtce_pus::{
     AckFlags, BCH_CODEBLOCK_LEN, BCH_DATA_LEN, CFDP_VERSION, CLTU_START_SEQ, CLTU_TAIL_SEQ,
@@ -288,6 +295,67 @@ pub unsafe extern "C" fn wasm_decode_aos_frames(
         has_ocf != 0,
         has_fecf != 0,
         vcid_filter,
+        limit,
+    ) {
+        Ok(json) => {
+            store_result(json.into_bytes());
+            0
+        }
+        Err(err) => store_json_error(&err),
+    }
+}
+
+/// Reassembles CCSDS 732.1-B-2 USLP Transfer Frames (`TFDF` rule `0b000`, Packets Spanning
+/// Multiple Frames) into CCSDS 133.0-B-2 Space Packets directly in WebAssembly linear memory,
+/// decodes them against an XTCE 1.2 XML definition, and writes the complete JSON report into
+/// the result buffer.
+///
+/// Pass `vcid_filter < 0` to accept all Virtual Channels (`0..=63`), or `0..=63` to filter to a
+/// single Virtual Channel. Pass `map_filter < 0` to accept all MAP IDs (`0..=15`), or `0..=15`
+/// to filter to a single MAP ID. Set `has_fecf != 0` when each transfer frame carries a trailing
+/// 2-byte CRC-16-CCITT Frame Error Control Field.
+///
+/// Returns `0` on success, or `1` on fatal error.
+///
+/// # Safety
+///
+/// `xml_ptr` and `frames_ptr` must point to valid byte slices of lengths `xml_len` and
+/// `frames_len` in linear memory.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn wasm_decode_uslp_frames(
+    xml_ptr: *const u8,
+    xml_len: usize,
+    frames_ptr: *const u8,
+    frames_len: usize,
+    insert_zone_len: usize,
+    has_fecf: u32,
+    vcid_filter: i32,
+    map_filter: i32,
+    max_packets: usize,
+) -> i32 {
+    if xml_ptr.is_null() || xml_len == 0 {
+        return store_json_error("empty XTCE XML buffer");
+    }
+    if frames_ptr.is_null() || frames_len == 0 {
+        return store_json_error("empty USLP transfer frame buffer");
+    }
+    // SAFETY: Caller guarantees both slices are valid in linear memory.
+    let xml_bytes = unsafe { std::slice::from_raw_parts(xml_ptr, xml_len) };
+    // SAFETY: Caller guarantees both slices are valid in linear memory.
+    let frames_bytes = unsafe { std::slice::from_raw_parts(frames_ptr, frames_len) };
+    let Ok(xml_str) = std::str::from_utf8(xml_bytes) else {
+        return store_json_error("XTCE XML is not valid UTF-8");
+    };
+
+    let limit = if max_packets == 0 { 500 } else { max_packets };
+    match decode_uslp_frames_to_json(
+        xml_str,
+        frames_bytes,
+        insert_zone_len,
+        has_fecf != 0,
+        vcid_filter,
+        map_filter,
         limit,
     ) {
         Ok(json) => {
@@ -1084,6 +1152,174 @@ pub fn decode_aos_frames_to_json(
         frames_bytes.len()
     );
     append_vcid_counts_json(&mut out, &vcid_counts);
+    let _ = write!(
+        out,
+        ",\"packets_reassembled\":{},\"decoded_packets\":{},\"unrecognized_packets\":{},\"failed_packets\":{},\"crc_valid_packets\":{},\"stream_bytes\":{}",
+        acc.total_packets,
+        acc.decoded_packets,
+        acc.unrecognized_packets,
+        acc.failed_packets,
+        acc.crc_valid_packets,
+        acc.payload_bytes
+    );
+    append_db_stats_json(&mut out, &stats);
+    append_container_distribution_json(&mut out, &acc.container_counts);
+    out.push_str(",\"packets\":");
+    out.push_str(&acc.packets_json);
+    out.push('}');
+
+    Ok(out)
+}
+
+/// Reassembles variable- or fixed-length CCSDS 732.1-B-2 USLP Transfer Frames (`TFDF` rule
+/// `0b000`) into CCSDS 133.0-B-2 Space Packets and decodes them against an XTCE 1.2 XML
+/// definition, returning a JSON report.
+///
+/// `vcid_filter < 0` accepts all Virtual Channels (`0..=63`); values `0..=63` filter packet
+/// reassembly to that single Virtual Channel. `map_filter < 0` accepts all MAP IDs (`0..=15`);
+/// values `0..=15` filter packet reassembly to that single MAP ID.
+///
+/// # Errors
+///
+/// Returns an error string if `vcid_filter > 63`, `map_filter > 15`, or the XTCE XML cannot be
+/// parsed / has no root container.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_uslp_frames_to_json(
+    xml_str: &str,
+    frames_bytes: &[u8],
+    insert_zone_len: usize,
+    has_fecf: bool,
+    vcid_filter: i32,
+    map_filter: i32,
+    max_packets: usize,
+) -> Result<String, String> {
+    let virtual_channel = if vcid_filter < 0 {
+        None
+    } else if vcid_filter <= i32::from(USLP_MAX_VCID) {
+        Some(vcid_filter as u8)
+    } else {
+        return Err(format!(
+            "invalid USLP VCID filter {vcid_filter} (expected < 0 for all or 0..={USLP_MAX_VCID})"
+        ));
+    };
+
+    let map_id = if map_filter < 0 {
+        None
+    } else if map_filter <= i32::from(USLP_MAX_MAP_ID) {
+        Some(map_filter as u8)
+    } else {
+        return Err(format!(
+            "invalid USLP MAP ID filter {map_filter} (expected < 0 for all or 0..={USLP_MAX_MAP_ID})"
+        ));
+    };
+
+    let db = XtceDb::from_xml(xml_str).map_err(|e| e.to_string())?;
+    let stats = db.stats();
+    let decoder = Decoder::new(&db).map_err(|e| e.to_string())?;
+
+    let root_name = db
+        .space_systems()
+        .first()
+        .map_or("Unknown", |ss| db.name(ss.name));
+
+    let mut reassembler = UslpFrameReassembler::new(UslpFrameConfig {
+        insert_zone_length: insert_zone_len,
+        has_fecf,
+        virtual_channel,
+        map_id,
+    })
+    .map_err(|e| e.to_string())?;
+
+    let mut frames_processed = 0usize;
+    let mut fecf_errors = 0usize;
+    let mut frame_errors = 0usize;
+    let mut trailing_bytes = 0usize;
+    let mut vcid_counts = [0usize; (USLP_MAX_VCID as usize) + 1];
+    let mut map_counts = [0usize; (USLP_MAX_MAP_ID as usize) + 1];
+    let mut acc = PacketBatchAccumulator::new(max_packets);
+    let mut offset = 0usize;
+
+    while offset < frames_bytes.len() {
+        let Some(remaining) = frames_bytes.get(offset..) else {
+            break;
+        };
+        if remaining.len() < USLP_MIN_PRIMARY_HEADER_LEN {
+            trailing_bytes = remaining.len();
+            break;
+        }
+        let header = match UslpFrameHeader::parse(remaining) {
+            Ok(header) => header,
+            Err(UslpFrameError::FrameTooShort { .. }) => {
+                trailing_bytes = remaining.len();
+                break;
+            }
+            Err(_) => {
+                frame_errors += 1;
+                break;
+            }
+        };
+        let frame_len = header.total_frame_len();
+        if frame_len < header.header_len() {
+            frame_errors += 1;
+            break;
+        }
+        if frame_len > remaining.len() {
+            trailing_bytes = remaining.len();
+            break;
+        }
+        let Some(frame) = remaining.get(..frame_len) else {
+            trailing_bytes = remaining.len();
+            break;
+        };
+        frames_processed += 1;
+        match reassembler.push_frame_with(frame, |packet_bytes| {
+            acc.process_packet(&db, &decoder, packet_bytes);
+        }) {
+            Ok(()) => {
+                if let Some(count) = vcid_counts.get_mut(usize::from(header.virtual_channel_id)) {
+                    *count += 1;
+                }
+                if let Some(count) = map_counts.get_mut(usize::from(header.map_id)) {
+                    *count += 1;
+                }
+            }
+            Err(UslpFrameError::FecfMismatch { .. }) => {
+                fecf_errors += 1;
+            }
+            Err(_) => {
+                frame_errors += 1;
+            }
+        }
+        offset += frame_len;
+    }
+    acc.finish_packets_json();
+
+    let mut out = String::with_capacity(acc.packets_json.len() + 1024);
+    out.push_str("{\"ok\":true,\"root_space_system\":");
+    push_json_str(&mut out, root_name);
+    let _ = write!(
+        out,
+        ",\"insert_zone_len\":{insert_zone_len},\"has_fecf\":{has_fecf},\"vcid_filter\":"
+    );
+    if let Some(vcid) = virtual_channel {
+        let _ = write!(out, "{vcid}");
+    } else {
+        out.push_str("null");
+    }
+    out.push_str(",\"map_filter\":");
+    if let Some(mid) = map_id {
+        let _ = write!(out, "{mid}");
+    } else {
+        out.push_str("null");
+    }
+    let _ = write!(
+        out,
+        ",\"input_bytes\":{},\"trailing_bytes\":{trailing_bytes},\"frames_processed\":{frames_processed},\"fecf_errors\":{fecf_errors},\"frame_errors\":{frame_errors},\"vcid_counts\":",
+        frames_bytes.len()
+    );
+    append_vcid_counts_json(&mut out, &vcid_counts);
+    out.push_str(",\"map_counts\":");
+    append_vcid_counts_json(&mut out, &map_counts);
     let _ = write!(
         out,
         ",\"packets_reassembled\":{},\"decoded_packets\":{},\"unrecognized_packets\":{},\"failed_packets\":{},\"crc_valid_packets\":{},\"stream_bytes\":{}",
@@ -2699,6 +2935,92 @@ fn run_cop1_lockout_scenario(
     Ok(())
 }
 
+/// Runs a deterministic CCSDS 131.0-B-5 CADU framing, §10 pseudo-randomizer, and
+/// Reed-Solomon RS(255,223) forward error correction simulation in memory and writes the JSON
+/// result into the result buffer.
+///
+/// Builds a 223-byte transfer frame payload carrying a real encoded ECSS PUS-C `TM[3,25]`
+/// housekeeping packet, encodes it into a 259-byte CADU (`0x1ACFFC1D` + 255-byte randomized
+/// RS codeword), deterministically flips `byte_errors.min(32)` distinct bytes inside the
+/// randomized codeword, and runs [`decode_cadu_rs255_223`].
+///
+/// Both `"CORRECTED_OK"` (0..=16 errors) and `"UNCORRECTABLE"` (17..=32 errors) are valid
+/// simulation outcomes and return `0`; `1` is returned only on unexpected internal errors.
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_simulate_cadu_rs255_223(byte_errors: u32) -> i32 {
+    match simulate_cadu_rs255_223_to_json(byte_errors) {
+        Ok(json) => {
+            store_result(json.into_bytes());
+            0
+        }
+        Err(err) => store_json_error(&err),
+    }
+}
+
+/// Pure-Rust helper backing [`wasm_simulate_cadu_rs255_223`].
+///
+/// # Errors
+///
+/// Returns an error string if the PUS-C payload fails to encode or CADU decoding fails with an
+/// unexpected error other than [`CodingError::Uncorrectable`].
+pub fn simulate_cadu_rs255_223_to_json(byte_errors: u32) -> Result<String, String> {
+    const MAX_DEMO_ERRORS: u32 = 32;
+
+    let mut payload = [0u8; RS_K];
+    let hk = ObcHousekeeping {
+        uptime_s: 1234,
+        bus_voltage_mv: 28_250,
+        obc_temp_cdeg: 2_310,
+        mode: 2,
+    };
+    let app = hk.to_app_data();
+    let params = TmParams {
+        apid: 0x010,
+        sequence_count: 1,
+        service: 3,
+        subtype: 25,
+        msg_counter: 1,
+        destination_id: 0x0001,
+        timestamp: CucTimestamp {
+            coarse_seconds: 1234,
+            fine_subseconds: 0,
+        },
+    };
+    encode_tm(&params, &app, &mut payload).map_err(|e| format!("TM encode error: {e:?}"))?;
+
+    let mut cadu = [0u8; CADU_RS255_LEN];
+    encode_cadu_rs255_223(&payload, &mut cadu);
+
+    let injected_errors = byte_errors.min(MAX_DEMO_ERRORS);
+    // Stride 7 is coprime to 255, so all 32 flipped indices inside `cadu[4..259]` are distinct.
+    for i in 0..injected_errors {
+        let offset = 4usize + ((i as usize * 7 + 3) % RS_N);
+        if let Some(byte) = cadu.get_mut(offset) {
+            *byte ^= 0xA5;
+        }
+    }
+
+    let mut recovered_payload = [0u8; RS_K];
+    let (recovered, corrected_errors, payload_exact_match, status) =
+        match decode_cadu_rs255_223(&cadu, &mut recovered_payload) {
+            Ok(corrected) => (
+                true,
+                corrected,
+                recovered_payload == payload,
+                "CORRECTED_OK",
+            ),
+            Err(CodingError::Uncorrectable { .. }) => (false, 0, false, "UNCORRECTABLE"),
+            Err(err) => return Err(err.to_string()),
+        };
+
+    let mut out = String::with_capacity(224);
+    let _ = write!(
+        out,
+        "{{\"ok\":true,\"cadu_len\":{CADU_RS255_LEN},\"asm_hex\":\"1ACFFC1D\",\"injected_errors\":{injected_errors},\"corrected_errors\":{corrected_errors},\"recovered\":{recovered},\"payload_exact_match\":{payload_exact_match},\"status\":\"{status}\"}}"
+    );
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3547,5 +3869,271 @@ mod tests {
                 .expect("decodes C-ABI AOS frames");
         assert!(abi_json.contains("\"packets_reassembled\":12"));
         assert_eq!(wasm_generate_aos_frames(0, 12, 64, 64, -1), 1);
+    }
+
+    #[test]
+    fn simulate_cadu_rs255_223_recovers_16_and_rejects_17_errors() {
+        for errors in [0u32, 8, 16] {
+            let json = simulate_cadu_rs255_223_to_json(errors).expect("CADU RS simulation");
+            assert!(json.contains("\"ok\":true"), "got: {json}");
+            assert!(json.contains("\"cadu_len\":259"), "got: {json}");
+            assert!(json.contains("\"asm_hex\":\"1ACFFC1D\""), "got: {json}");
+            assert!(
+                json.contains(&format!("\"injected_errors\":{errors}")),
+                "got: {json}"
+            );
+            assert!(
+                json.contains(&format!("\"corrected_errors\":{errors}")),
+                "got: {json}"
+            );
+            assert!(json.contains("\"recovered\":true"), "got: {json}");
+            assert!(json.contains("\"payload_exact_match\":true"), "got: {json}");
+            assert!(json.contains("\"status\":\"CORRECTED_OK\""), "got: {json}");
+        }
+
+        let uncorrectable =
+            simulate_cadu_rs255_223_to_json(17).expect("17-error CADU RS simulation");
+        assert!(
+            uncorrectable.contains("\"injected_errors\":17"),
+            "got: {uncorrectable}"
+        );
+        assert!(
+            uncorrectable.contains("\"corrected_errors\":0"),
+            "got: {uncorrectable}"
+        );
+        assert!(
+            uncorrectable.contains("\"recovered\":false"),
+            "got: {uncorrectable}"
+        );
+        assert!(
+            uncorrectable.contains("\"payload_exact_match\":false"),
+            "got: {uncorrectable}"
+        );
+        assert!(
+            uncorrectable.contains("\"status\":\"UNCORRECTABLE\""),
+            "got: {uncorrectable}"
+        );
+
+        // Error count is clamped to 32.
+        let clamped = simulate_cadu_rs255_223_to_json(99).expect("clamped CADU RS simulation");
+        assert!(clamped.contains("\"injected_errors\":32"), "got: {clamped}");
+        assert!(
+            clamped.contains("\"status\":\"UNCORRECTABLE\""),
+            "got: {clamped}"
+        );
+
+        // C-ABI export `wasm_simulate_cadu_rs255_223`.
+        assert_eq!(wasm_simulate_cadu_rs255_223(16), 0);
+        // SAFETY: `wasm_result_ptr` / `wasm_result_len` point to the thread-local result buffer.
+        let abi_ok = unsafe {
+            std::str::from_utf8(std::slice::from_raw_parts(
+                wasm_result_ptr(),
+                wasm_result_len(),
+            ))
+            .expect("valid UTF-8 JSON")
+        };
+        assert!(
+            abi_ok.contains("\"status\":\"CORRECTED_OK\""),
+            "got: {abi_ok}"
+        );
+
+        assert_eq!(wasm_simulate_cadu_rs255_223(17), 0);
+        // SAFETY: `wasm_result_ptr` / `wasm_result_len` point to the thread-local result buffer.
+        let abi_bad = unsafe {
+            std::str::from_utf8(std::slice::from_raw_parts(
+                wasm_result_ptr(),
+                wasm_result_len(),
+            ))
+            .expect("valid UTF-8 JSON")
+        };
+        assert!(
+            abi_bad.contains("\"status\":\"UNCORRECTABLE\""),
+            "got: {abi_bad}"
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_uslp_frame(
+        vcid: u8,
+        map_id: u8,
+        vcf_count_bytes: &[u8],
+        insert_zone: &[u8],
+        fhp: u16,
+        tfdz: &[u8],
+        ocf: Option<[u8; 4]>,
+        with_fecf: bool,
+    ) -> Vec<u8> {
+        let scid: u16 = 0x0123;
+        let vcf_count_len = vcf_count_bytes.len() as u8;
+        let total_len = 7
+            + vcf_count_bytes.len()
+            + insert_zone.len()
+            + 3
+            + tfdz.len()
+            + if ocf.is_some() { 4 } else { 0 }
+            + if with_fecf { 2 } else { 0 };
+        let word0 = (12u32 << 28)
+            | (u32::from(scid) << 12)
+            | (u32::from(vcid & USLP_MAX_VCID) << 5)
+            | (u32::from(map_id & USLP_MAX_MAP_ID) << 1);
+        let flags = (if ocf.is_some() { 0x08 } else { 0 }) | (vcf_count_len & 0x07);
+
+        let mut frame = Vec::with_capacity(total_len);
+        frame.extend_from_slice(&word0.to_be_bytes());
+        frame.extend_from_slice(&((total_len - 1) as u16).to_be_bytes());
+        frame.push(flags);
+        frame.extend_from_slice(vcf_count_bytes);
+        frame.extend_from_slice(insert_zone);
+        frame.push(0x00);
+        frame.extend_from_slice(&fhp.to_be_bytes());
+        frame.extend_from_slice(tfdz);
+        if let Some(ocf_bytes) = ocf {
+            frame.extend_from_slice(&ocf_bytes);
+        }
+        if with_fecf {
+            let crc = xtce_decode::tm_frame::crc16_ccitt(&frame);
+            frame.extend_from_slice(&crc.to_be_bytes());
+        }
+        frame
+    }
+
+    #[test]
+    fn decode_uslp_frames_reassembles_fragmented_packet_with_filters_and_fecf() {
+        let mut payload = Vec::with_capacity(4);
+        payload.extend_from_slice(&21_000u16.to_be_bytes());
+        payload.extend_from_slice(&24i16.to_be_bytes());
+        let pkt = make_ccsds_packet(0x042, 7, &payload);
+        assert_eq!(pkt.len(), 10);
+
+        let insert_zone = [0xAA, 0xBB];
+        let ocf = [0x01, 0x02, 0x03, 0x04];
+        let f1 = make_uslp_frame(
+            42,
+            7,
+            &[0x00, 0x01],
+            &insert_zone,
+            0,
+            &pkt[0..5],
+            Some(ocf),
+            true,
+        );
+        let wrong_vc = make_uslp_frame(
+            12,
+            7,
+            &[0x00, 0x01],
+            &insert_zone,
+            0,
+            &[0xFF; 4],
+            Some(ocf),
+            true,
+        );
+        let wrong_map = make_uslp_frame(
+            42,
+            3,
+            &[0x00, 0x01],
+            &insert_zone,
+            0,
+            &[0xEE; 4],
+            Some(ocf),
+            true,
+        );
+        let f2 = make_uslp_frame(
+            42,
+            7,
+            &[0x00, 0x02],
+            &insert_zone,
+            xtce_decode::uslp_frame::USLP_FHP_NO_HEADER,
+            &pkt[5..10],
+            Some(ocf),
+            true,
+        );
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&f1);
+        stream.extend_from_slice(&wrong_vc);
+        stream.extend_from_slice(&wrong_map);
+        stream.extend_from_slice(&f2);
+
+        let json = decode_uslp_frames_to_json(ALARM_CCSDS_XML, &stream, 2, true, 42, 7, 100)
+            .expect("reassembles and decodes fragmented USLP packet");
+        assert!(json.contains("\"ok\":true"), "got: {json}");
+        assert!(json.contains("\"insert_zone_len\":2"), "got: {json}");
+        assert!(json.contains("\"has_fecf\":true"), "got: {json}");
+        assert!(json.contains("\"vcid_filter\":42"), "got: {json}");
+        assert!(json.contains("\"map_filter\":7"), "got: {json}");
+        assert!(json.contains("\"frames_processed\":4"), "got: {json}");
+        assert!(json.contains("\"fecf_errors\":0"), "got: {json}");
+        assert!(json.contains("\"frame_errors\":0"), "got: {json}");
+        assert!(json.contains("\"trailing_bytes\":0"), "got: {json}");
+        assert!(
+            json.contains("\"vcid_counts\":{\"12\":1,\"42\":3}"),
+            "got: {json}"
+        );
+        assert!(
+            json.contains("\"map_counts\":{\"3\":1,\"7\":3}"),
+            "got: {json}"
+        );
+        assert!(json.contains("\"packets_reassembled\":1"), "got: {json}");
+        assert!(json.contains("\"decoded_packets\":1"), "got: {json}");
+        assert!(json.contains("\"max_alarm\":\"CRITICAL\""), "got: {json}");
+        assert!(
+            json.contains("\"name\":\"VBUS\",\"raw\":\"21000\",\"eng\":\"21\",\"unit\":\"V\",\"alarm\":\"CRITICAL\",\"valid_range\":true"),
+            "got: {json}"
+        );
+
+        // Verify FECF CRC-16-CCITT error detection on a corrupted frame.
+        let mut bad_frame = f1;
+        if let Some(last) = bad_frame.last_mut() {
+            *last ^= 0xFF;
+        }
+        let bad_json =
+            decode_uslp_frames_to_json(ALARM_CCSDS_XML, &bad_frame, 2, true, -1, -1, 100)
+                .expect("reports FECF error without failing");
+        assert!(bad_json.contains("\"fecf_errors\":1"), "got: {bad_json}");
+        assert!(
+            bad_json.contains("\"packets_reassembled\":0"),
+            "got: {bad_json}"
+        );
+
+        // Reject out-of-range VCID (> 63) and MAP ID (> 15) filters.
+        assert!(
+            decode_uslp_frames_to_json(ALARM_CCSDS_XML, &stream, 2, true, 64, -1, 100).is_err()
+        );
+        assert!(
+            decode_uslp_frames_to_json(ALARM_CCSDS_XML, &stream, 2, true, -1, 16, 100).is_err()
+        );
+
+        // Exercise C-ABI export `wasm_decode_uslp_frames` (happy path + null buffer error).
+        // SAFETY: Both slices are valid UTF-8 / byte buffers for the duration of the call.
+        let rc = unsafe {
+            wasm_decode_uslp_frames(
+                ALARM_CCSDS_XML.as_ptr(),
+                ALARM_CCSDS_XML.len(),
+                stream.as_ptr(),
+                stream.len(),
+                2,
+                1,
+                42,
+                7,
+                0,
+            )
+        };
+        assert_eq!(rc, 0);
+        // SAFETY: `wasm_result_ptr` / `wasm_result_len` point to the thread-local result buffer.
+        let abi_json = unsafe {
+            std::str::from_utf8(std::slice::from_raw_parts(
+                wasm_result_ptr(),
+                wasm_result_len(),
+            ))
+            .expect("valid UTF-8 JSON")
+        };
+        assert!(abi_json.contains("\"packets_reassembled\":1"));
+        assert!(abi_json.contains("\"max_alarm\":\"CRITICAL\""));
+
+        // SAFETY: Passing null pointers is explicitly handled and returns error code 1.
+        let rc_err = unsafe {
+            wasm_decode_uslp_frames(std::ptr::null(), 0, std::ptr::null(), 0, 2, 1, -1, -1, 0)
+        };
+        assert_eq!(rc_err, 1);
     }
 }
