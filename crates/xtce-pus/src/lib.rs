@@ -28,6 +28,7 @@
 
 pub mod ccsds_link;
 pub mod cfdp;
+pub mod cop1;
 pub mod crc;
 pub mod hil;
 pub mod packet;
@@ -46,6 +47,7 @@ pub use cfdp::{
     CfdpConditionCode, CfdpDirection, CfdpDirective, CfdpError, CfdpHeader, CfdpMode, CfdpPduType,
     CfdpReceiver, EofPdu, FileDataPdu, FinishedPdu, MetadataPdu, NakPdu, cfdp_checksum,
 };
+pub use cop1::{Cop1Error, Farm1Decision, Farm1State, Fop1Action, Fop1State};
 pub use crc::{crc16_ccitt, verify_crc16_ccitt};
 pub use hil::{
     ERR_CODE_CRC_MISMATCH, ERR_CODE_NOT_A_TC, ERR_CODE_UNSUPPORTED, EVENT_ID_CORRUPTED_TC,
