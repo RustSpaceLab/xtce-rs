@@ -32,9 +32,12 @@ use std::path::PathBuf;
 use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyString};
+use xtce_decode::uslp_frame::{
+    USLP_MAX_MAP_ID, USLP_MAX_VCID, USLP_MIN_PRIMARY_HEADER_LEN, parse_stream_frame_len,
+};
 use xtce_decode::{
     AlarmLevel, AosFrameConfig, AosFrameReassembler, DecodeError, Decoder, EngValue, PacketIter,
-    RawValue, TmFrameConfig, TmFrameReassembler,
+    RawValue, TmFrameConfig, TmFrameReassembler, UslpFrameConfig, UslpFrameReassembler,
 };
 use xtce_model::{ParamId, XtceDb};
 
@@ -331,6 +334,61 @@ impl Definition {
             .collect()
     }
 
+    /// Reassembles CCSDS 732.1-B-2 USLP Transfer Frames and decodes every extracted Space Packet.
+    #[pyo3(signature = (data, *, insert_zone_length = 0, has_fecf = false, vcid = None, map_id = None, root = None, raw = false, skip_unrecognized = false, include_alarms = false))]
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+    fn decode_uslp_frames(
+        &self,
+        py: Python<'_>,
+        data: &[u8],
+        insert_zone_length: usize,
+        has_fecf: bool,
+        vcid: Option<u8>,
+        map_id: Option<u8>,
+        root: Option<&str>,
+        raw: bool,
+        skip_unrecognized: bool,
+        include_alarms: bool,
+    ) -> PyResult<Vec<Py<PyDict>>> {
+        if let Some(vc) = vcid {
+            if vc > USLP_MAX_VCID {
+                return Err(PyValueError::new_err(format!(
+                    "USLP virtual channel ID must be in 0..={USLP_MAX_VCID}, got {vc}"
+                )));
+            }
+        }
+        if let Some(map) = map_id {
+            if map > USLP_MAX_MAP_ID {
+                return Err(PyValueError::new_err(format!(
+                    "USLP MAP ID must be in 0..={USLP_MAX_MAP_ID}, got {map}"
+                )));
+            }
+        }
+
+        let decoder = self.decoder(root)?;
+        let config = UslpFrameConfig {
+            insert_zone_length,
+            has_fecf,
+            virtual_channel: vcid,
+            map_id,
+        };
+
+        let rows = py.detach(|| {
+            decode_uslp_frame_rows(
+                &decoder,
+                data,
+                config,
+                raw,
+                skip_unrecognized,
+                include_alarms,
+            )
+        })?;
+
+        rows.into_iter()
+            .map(|row| self.row_to_dict(py, row))
+            .collect()
+    }
+
     /// Decodes one CCSDS packet, header included.
     #[pyo3(signature = (data, *, root = None, raw = false, include_alarms = false))]
     fn decode(
@@ -527,6 +585,74 @@ fn decode_aos_frame_rows(
     }
 
     Ok(rows)
+}
+
+/// Reassembles CCSDS 732.1-B-2 USLP Transfer Frames and decodes each extracted Space Packet.
+fn decode_uslp_frame_rows(
+    decoder: &Decoder<'_>,
+    data: &[u8],
+    config: UslpFrameConfig,
+    raw: bool,
+    skip_unrecognized: bool,
+    include_alarms: bool,
+) -> PyResult<Vec<DecodedRow>> {
+    let mut rows = Vec::new();
+    let mut reassembler = UslpFrameReassembler::new(config).map_err(uslp_frame_error)?;
+    let mut decode_err: Option<PyErr> = None;
+    let mut offset = 0usize;
+
+    while offset < data.len() {
+        let Some(remaining) = data.get(offset..) else {
+            break;
+        };
+        if remaining.len() < USLP_MIN_PRIMARY_HEADER_LEN {
+            return Err(uslp_trailing_bytes_error(remaining.len()));
+        }
+        let frame_len = parse_stream_frame_len(remaining).map_err(uslp_frame_error)?;
+        let Some(frame) = remaining.get(..frame_len) else {
+            return Err(uslp_truncated_frame_error(
+                offset,
+                frame_len,
+                remaining.len(),
+            ));
+        };
+        reassembler
+            .push_frame_with(frame, |pkt_bytes| {
+                handle_frame_packet(
+                    decoder,
+                    pkt_bytes,
+                    raw,
+                    skip_unrecognized,
+                    include_alarms,
+                    &mut rows,
+                    &mut decode_err,
+                );
+            })
+            .map_err(uslp_frame_error)?;
+
+        if let Some(err) = decode_err.take() {
+            return Err(err);
+        }
+        offset += frame_len;
+    }
+
+    Ok(rows)
+}
+
+fn uslp_frame_error(error: xtce_decode::UslpFrameError) -> PyErr {
+    PyValueError::new_err(error.to_string())
+}
+
+fn uslp_trailing_bytes_error(trailing: usize) -> PyErr {
+    PyValueError::new_err(format!(
+        "USLP frame stream has {trailing} trailing incomplete byte(s)"
+    ))
+}
+
+fn uslp_truncated_frame_error(offset: usize, declared: usize, remaining: usize) -> PyErr {
+    PyValueError::new_err(format!(
+        "USLP frame at offset {offset} declares {declared} byte(s), but only {remaining} remain"
+    ))
 }
 
 fn handle_frame_packet(
