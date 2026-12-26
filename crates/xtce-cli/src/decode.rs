@@ -11,6 +11,10 @@ use xtce_decode::aos_frame::{
 use xtce_decode::tm_frame::{
     TM_FECF_LEN, TM_PRIMARY_HEADER_LEN, TmFrameConfig, TmFrameReassembler,
 };
+use xtce_decode::uslp_frame::{
+    USLP_MAX_MAP_ID, USLP_MAX_VCID, USLP_MIN_PRIMARY_HEADER_LEN, UslpFrameConfig,
+    UslpFrameReassembler, parse_stream_frame_len,
+};
 use xtce_decode::{DecodeError, Decoder, EngValue, PacketReader, RawValue};
 use xtce_model::XtceDb;
 
@@ -50,6 +54,11 @@ pub struct Options<'a> {
     pub aos_ocf: bool,
     pub aos_fecf: bool,
     pub aos_vcid: Option<u8>,
+    pub uslp: bool,
+    pub uslp_insert_zone: usize,
+    pub uslp_fecf: bool,
+    pub uslp_vcid: Option<u8>,
+    pub uslp_map_id: Option<u8>,
 }
 
 fn open_packet_source(packets: &Path) -> std::io::Result<Box<dyn Read>> {
@@ -123,8 +132,15 @@ fn validate_frame_options(options: &Options<'_>) -> Result<(), Box<dyn std::erro
     if options.tm_frame_len.is_some() && options.aos_frame_len.is_some() {
         return Err("cannot specify both --tm-frame-len and --aos-frame-len".into());
     }
+    if options.uslp && options.tm_frame_len.is_some() {
+        return Err("cannot specify both --uslp and --tm-frame-len".into());
+    }
+    if options.uslp && options.aos_frame_len.is_some() {
+        return Err("cannot specify both --uslp and --aos-frame-len".into());
+    }
     validate_tm_options(options)?;
     validate_aos_options(options)?;
+    validate_uslp_options(options)?;
     Ok(())
 }
 
@@ -169,6 +185,30 @@ fn validate_aos_options(options: &Options<'_>) -> Result<(), Box<dyn std::error:
         return Err(
             "--aos-insert-zone, --aos-ocf, --aos-fecf, and --aos-vcid require --aos-frame-len"
                 .into(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_uslp_options(options: &Options<'_>) -> Result<(), Box<dyn std::error::Error>> {
+    if options.uslp {
+        if let Some(vcid) = options.uslp_vcid {
+            if vcid > USLP_MAX_VCID {
+                return Err(format!("--uslp-vcid must be in 0..=63, got {vcid}").into());
+            }
+        }
+        if let Some(map_id) = options.uslp_map_id {
+            if map_id > USLP_MAX_MAP_ID {
+                return Err(format!("--uslp-map-id must be in 0..=15, got {map_id}").into());
+            }
+        }
+    } else if options.uslp_insert_zone != 0
+        || options.uslp_fecf
+        || options.uslp_vcid.is_some()
+        || options.uslp_map_id.is_some()
+    {
+        return Err(
+            "--uslp-insert-zone, --uslp-fecf, --uslp-vcid, and --uslp-map-id require --uslp".into(),
         );
     }
     Ok(())
@@ -444,6 +484,8 @@ fn decode_stream_to_sink<R: Read, S: PacketSink>(
         decode_tm_frames(decoder, source, sink, options, frame_len)
     } else if let Some(frame_len) = options.aos_frame_len {
         decode_aos_frames(decoder, source, sink, options, frame_len)
+    } else if options.uslp {
+        decode_uslp_frames(decoder, source, sink, options)
     } else {
         decode_raw_packets(decoder, source, sink, options)
     }
@@ -549,34 +591,122 @@ fn decode_aos_frames<R: Read, S: PacketSink>(
     Ok(counters)
 }
 
-fn read_next_frame<R: Read>(
+fn decode_uslp_frames<R: Read, S: PacketSink>(
+    decoder: &Decoder<'_>,
+    mut source: R,
+    sink: &mut S,
+    options: &Options<'_>,
+) -> Result<DecodeCounters, Box<dyn std::error::Error>> {
+    let mut reassembler = UslpFrameReassembler::new(UslpFrameConfig {
+        insert_zone_length: options.uslp_insert_zone,
+        has_fecf: options.uslp_fecf,
+        virtual_channel: options.uslp_vcid,
+        map_id: options.uslp_map_id,
+    })?;
+    let mut frame_buf = vec![0u8; USLP_MIN_PRIMARY_HEADER_LEN];
+    let mut skip_buf = [0u8; 64];
+    let mut counters = DecodeCounters::default();
+    let mut sink_error: Option<Box<dyn std::error::Error>> = None;
+
+    loop {
+        if options.limit.is_some_and(|limit| counters.total >= limit) {
+            break;
+        }
+        let Some(frame_len) = read_next_uslp_frame(
+            &mut source,
+            options.skip_header_bytes,
+            &mut frame_buf,
+            &mut skip_buf,
+        )?
+        else {
+            break;
+        };
+        let Some(frame) = frame_buf.get(..frame_len) else {
+            return Err("internal USLP frame buffer size error".into());
+        };
+        reassembler.push_frame_with(frame, |packet_bytes| {
+            if sink_error.is_some() || options.limit.is_some_and(|limit| counters.total >= limit) {
+                return;
+            }
+            if let Err(err) = process_packet(decoder, packet_bytes, sink, options, &mut counters) {
+                sink_error = Some(err);
+            }
+        })?;
+        if let Some(err) = sink_error {
+            return Err(err);
+        }
+    }
+    Ok(counters)
+}
+
+fn read_next_uslp_frame<R: Read>(
     source: &mut R,
     skip_header_bytes: usize,
-    frame_buf: &mut [u8],
-    label: &str,
+    frame_buf: &mut Vec<u8>,
+    skip_buf: &mut [u8; 64],
+) -> Result<Option<usize>, Box<dyn std::error::Error>> {
+    if !skip_stream_bytes(source, skip_header_bytes, skip_buf)? {
+        return Ok(None);
+    }
+    if frame_buf.len() < USLP_MIN_PRIMARY_HEADER_LEN {
+        frame_buf.resize(USLP_MIN_PRIMARY_HEADER_LEN, 0);
+    }
+    let Some(header_prefix) = frame_buf.get_mut(..USLP_MIN_PRIMARY_HEADER_LEN) else {
+        return Ok(None);
+    };
+    if !read_exact_or_eof(source, header_prefix, "USLP")? {
+        return Ok(None);
+    }
+    let frame_len = parse_stream_frame_len(header_prefix)?;
+    if frame_buf.len() < frame_len {
+        frame_buf.resize(frame_len, 0);
+    }
+    let Some(rest) = frame_buf.get_mut(USLP_MIN_PRIMARY_HEADER_LEN..frame_len) else {
+        return Err("internal USLP frame buffer resize error".into());
+    };
+    read_exact_required(source, rest, frame_len, USLP_MIN_PRIMARY_HEADER_LEN, "USLP")?;
+    Ok(Some(frame_len))
+}
+
+fn skip_stream_bytes<R: Read>(
+    source: &mut R,
+    skip_header_bytes: usize,
+    skip_buf: &mut [u8; 64],
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let mut skipped = 0usize;
-    let mut skip_buf = [0u8; 64];
     while skipped < skip_header_bytes {
         let to_read = (skip_header_bytes - skipped).min(skip_buf.len());
-        match source.read(&mut skip_buf[..to_read]) {
+        let Some(slice) = skip_buf.get_mut(..to_read) else {
+            return Ok(false);
+        };
+        match source.read(slice) {
             Ok(0) => return Ok(false),
             Ok(n) => skipped += n,
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
             Err(err) => return Err(err.into()),
         }
     }
+    Ok(true)
+}
 
+fn read_exact_or_eof<R: Read>(
+    source: &mut R,
+    buf: &mut [u8],
+    label: &str,
+) -> Result<bool, Box<dyn std::error::Error>> {
     let mut read = 0usize;
-    while read < frame_buf.len() {
-        match source.read(&mut frame_buf[read..]) {
+    while read < buf.len() {
+        let Some(slice) = buf.get_mut(read..) else {
+            break;
+        };
+        match source.read(slice) {
             Ok(0) => {
                 if read == 0 {
                     return Ok(false);
                 }
                 return Err(format!(
                     "truncated {label} transfer frame: expected {} byte(s), got {read}",
-                    frame_buf.len()
+                    buf.len()
                 )
                 .into());
             }
@@ -586,6 +716,46 @@ fn read_next_frame<R: Read>(
         }
     }
     Ok(true)
+}
+
+fn read_exact_required<R: Read>(
+    source: &mut R,
+    buf: &mut [u8],
+    total_expected: usize,
+    already_read: usize,
+    label: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut read = 0usize;
+    while read < buf.len() {
+        let Some(slice) = buf.get_mut(read..) else {
+            break;
+        };
+        match source.read(slice) {
+            Ok(0) => {
+                return Err(format!(
+                    "truncated {label} transfer frame: expected {total_expected} byte(s), got {}",
+                    already_read + read
+                )
+                .into());
+            }
+            Ok(n) => read += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+fn read_next_frame<R: Read>(
+    source: &mut R,
+    skip_header_bytes: usize,
+    frame_buf: &mut [u8],
+    label: &str,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let mut skip_buf = [0u8; 64];
+    if !skip_stream_bytes(source, skip_header_bytes, &mut skip_buf)? {
+        return Ok(false);
+    }
+    read_exact_or_eof(source, frame_buf, label)
 }
 
 fn process_packet<S: PacketSink>(
@@ -1218,6 +1388,11 @@ mod tests {
             aos_ocf: false,
             aos_fecf: false,
             aos_vcid: None,
+            uslp: false,
+            uslp_insert_zone: 0,
+            uslp_fecf: false,
+            uslp_vcid: None,
+            uslp_map_id: None,
         };
 
         super::write_csv(&mut out, 0, &packet, &options).expect("writes csv");
@@ -1273,6 +1448,11 @@ mod tests {
             aos_ocf: false,
             aos_fecf: false,
             aos_vcid: None,
+            uslp: false,
+            uslp_insert_zone: 0,
+            uslp_fecf: false,
+            uslp_vcid: None,
+            uslp_map_id: None,
         };
         let result = super::run(&options);
         assert!(result.is_err());
@@ -1304,6 +1484,11 @@ mod tests {
             aos_ocf: false,
             aos_fecf: false,
             aos_vcid: None,
+            uslp: false,
+            uslp_insert_zone: 0,
+            uslp_fecf: false,
+            uslp_vcid: None,
+            uslp_map_id: None,
         };
         let err = super::run(&missing_out).expect_err("parquet without --out must fail");
         assert!(err.to_string().contains("--out"), "{err}");
@@ -1317,6 +1502,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn decodes_space_packet_fragmented_across_two_tm_transfer_frames() {
         const TM_XTCE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <xtce:SpaceSystem name="TmMission" xmlns:xtce="http://www.omg.org/spec/XTCE/20180204">
@@ -1416,6 +1602,11 @@ mod tests {
             aos_ocf: false,
             aos_fecf: false,
             aos_vcid: None,
+            uslp: false,
+            uslp_insert_zone: 0,
+            uslp_fecf: false,
+            uslp_vcid: None,
+            uslp_map_id: None,
         };
 
         let mut out = Vec::new();
@@ -1456,6 +1647,11 @@ mod tests {
             aos_ocf: false,
             aos_fecf: false,
             aos_vcid: None,
+            uslp: false,
+            uslp_insert_zone: 0,
+            uslp_fecf: false,
+            uslp_vcid: None,
+            uslp_map_id: None,
         };
         assert!(super::validate_tm_options(&base).is_err());
 
@@ -1496,6 +1692,11 @@ mod tests {
             aos_ocf: false,
             aos_fecf: false,
             aos_vcid: None,
+            uslp: false,
+            uslp_insert_zone: 0,
+            uslp_fecf: false,
+            uslp_vcid: None,
+            uslp_map_id: None,
         };
 
         // AOS modifier flags without --aos-frame-len.
@@ -1645,12 +1846,236 @@ mod tests {
             aos_ocf: true,
             aos_fecf: true,
             aos_vcid: Some(42),
+            uslp: false,
+            uslp_insert_zone: 0,
+            uslp_fecf: false,
+            uslp_vcid: None,
+            uslp_map_id: None,
         };
 
         let mut out = Vec::new();
         let counters =
             super::decode_stream(&decoder, std::io::Cursor::new(stream), &mut out, &options)
                 .expect("AOS frame stream decodes end-to-end");
+
+        assert_eq!(counters.total, 1);
+        assert_eq!(counters.decoded, 1);
+        assert_eq!(counters.failed, 0);
+        assert_eq!(counters.unrecognised, 0);
+
+        let jsonl = String::from_utf8(out).expect("utf8 jsonl");
+        assert_eq!(
+            jsonl,
+            "{\"packet\":0,\"values\":{\"CCSDS_ID\":42,\"CCSDS_SEQ\":49153,\"CCSDS_LEN\":7,\"TEMP_RAW\":4660,\"VOLT_RAW\":22136}}\n"
+        );
+    }
+
+    #[test]
+    fn validates_uslp_frame_cli_options() {
+        let base = super::Options {
+            definition: std::path::Path::new("dummy.xml"),
+            packets: std::path::Path::new("dummy.bin"),
+            root: None,
+            skip_header_bytes: 0,
+            limit: None,
+            only: &[],
+            format: super::Format::Quiet,
+            out: None,
+            show_raw: false,
+            no_summary: true,
+            tm_frame_len: None,
+            tm_fecf: false,
+            tm_vcid: None,
+            aos_frame_len: None,
+            aos_insert_zone: 0,
+            aos_ocf: false,
+            aos_fecf: false,
+            aos_vcid: None,
+            uslp: false,
+            uslp_insert_zone: 0,
+            uslp_fecf: false,
+            uslp_vcid: None,
+            uslp_map_id: None,
+        };
+
+        let orphan_fecf = super::Options {
+            uslp_fecf: true,
+            ..base
+        };
+        assert!(super::validate_frame_options(&orphan_fecf).is_err());
+
+        let conflict_tm = super::Options {
+            tm_frame_len: Some(32),
+            uslp: true,
+            ..base
+        };
+        assert!(super::validate_frame_options(&conflict_tm).is_err());
+
+        let conflict_aos = super::Options {
+            aos_frame_len: Some(32),
+            uslp: true,
+            ..base
+        };
+        assert!(super::validate_frame_options(&conflict_aos).is_err());
+
+        let bad_vcid = super::Options {
+            uslp: true,
+            uslp_vcid: Some(64),
+            ..base
+        };
+        assert!(super::validate_frame_options(&bad_vcid).is_err());
+
+        let bad_map = super::Options {
+            uslp: true,
+            uslp_map_id: Some(16),
+            ..base
+        };
+        assert!(super::validate_frame_options(&bad_map).is_err());
+
+        let valid = super::Options {
+            uslp: true,
+            uslp_insert_zone: 2,
+            uslp_fecf: true,
+            uslp_vcid: Some(63),
+            uslp_map_id: Some(15),
+            ..base
+        };
+        assert!(super::validate_frame_options(&valid).is_ok());
+    }
+
+    fn build_test_uslp_frame(
+        vcid: u8,
+        map_id: u8,
+        vcf_count: u16,
+        fhp: u16,
+        tfdz: &[u8],
+    ) -> Vec<u8> {
+        let mut frame = Vec::new();
+        let word0 = (u32::from(xtce_decode::uslp_frame::USLP_VERSION) << 28)
+            | (0x0123u32 << 12)
+            | (u32::from(vcid & 0x3F) << 5)
+            | (u32::from(map_id & 0x0F) << 1);
+        frame.extend_from_slice(&word0.to_be_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        // OCF present (bit 3) + 2-byte VCF count.
+        frame.push(0x08 | 0x02);
+        frame.extend_from_slice(&vcf_count.to_be_bytes());
+        // 2-byte Insert Zone.
+        frame.extend_from_slice(&[0xAA, 0xBB]);
+        // TFDF header: construction rule 0b000, protocol id 0, 16-bit FHP.
+        frame.push(0x00);
+        frame.extend_from_slice(&fhp.to_be_bytes());
+        frame.extend_from_slice(tfdz);
+        // 4-byte OCF.
+        frame.extend_from_slice(&[0x01, 0x02, 0x03, 0x04]);
+
+        let total_len = frame.len() + xtce_decode::uslp_frame::USLP_FECF_LEN;
+        let [len_hi, len_lo] = u16::try_from(total_len - 1)
+            .expect("test frame fits in u16")
+            .to_be_bytes();
+        frame[4] = len_hi;
+        frame[5] = len_lo;
+
+        let crc = xtce_decode::tm_frame::crc16_ccitt(&frame);
+        frame.extend_from_slice(&crc.to_be_bytes());
+        frame
+    }
+
+    #[test]
+    fn decodes_space_packet_fragmented_across_two_uslp_transfer_frames() {
+        const USLP_XTCE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xtce:SpaceSystem name="UslpMission" xmlns:xtce="http://www.omg.org/spec/XTCE/20180204">
+  <xtce:TelemetryMetaData>
+    <xtce:ParameterTypeSet>
+      <xtce:IntegerParameterType name="U16" signed="false">
+        <xtce:IntegerDataEncoding sizeInBits="16" encoding="unsigned"/>
+      </xtce:IntegerParameterType>
+      <xtce:IntegerParameterType name="U32" signed="false">
+        <xtce:IntegerDataEncoding sizeInBits="32" encoding="unsigned"/>
+      </xtce:IntegerParameterType>
+    </xtce:ParameterTypeSet>
+    <xtce:ParameterSet>
+      <xtce:Parameter name="CCSDS_ID" parameterTypeRef="U16"/>
+      <xtce:Parameter name="CCSDS_SEQ" parameterTypeRef="U16"/>
+      <xtce:Parameter name="CCSDS_LEN" parameterTypeRef="U16"/>
+      <xtce:Parameter name="TEMP_RAW" parameterTypeRef="U32"/>
+      <xtce:Parameter name="VOLT_RAW" parameterTypeRef="U32"/>
+    </xtce:ParameterSet>
+    <xtce:ContainerSet>
+      <xtce:SequenceContainer name="CCSDSPacket">
+        <xtce:EntryList>
+          <xtce:ParameterRefEntry parameterRef="CCSDS_ID"/>
+          <xtce:ParameterRefEntry parameterRef="CCSDS_SEQ"/>
+          <xtce:ParameterRefEntry parameterRef="CCSDS_LEN"/>
+          <xtce:ParameterRefEntry parameterRef="TEMP_RAW"/>
+          <xtce:ParameterRefEntry parameterRef="VOLT_RAW"/>
+        </xtce:EntryList>
+      </xtce:SequenceContainer>
+    </xtce:ContainerSet>
+  </xtce:TelemetryMetaData>
+</xtce:SpaceSystem>
+"#;
+
+        let db = XtceDb::from_xml(USLP_XTCE).expect("valid XTCE definition");
+        let decoder = xtce_decode::Decoder::new(&db).expect("decoder builds");
+
+        let mut space_pkt = Vec::with_capacity(14);
+        space_pkt.extend_from_slice(&0x002Au16.to_be_bytes());
+        space_pkt.extend_from_slice(&0xC001u16.to_be_bytes());
+        space_pkt.extend_from_slice(&7u16.to_be_bytes());
+        space_pkt.extend_from_slice(&0x0000_1234u32.to_be_bytes());
+        space_pkt.extend_from_slice(&0x0000_5678u32.to_be_bytes());
+
+        let frame1 = build_test_uslp_frame(42, 7, 1, 0, &space_pkt[0..8]);
+        let wrong_vc = build_test_uslp_frame(11, 7, 0, 0, &[0xFF; 6]);
+        let wrong_map = build_test_uslp_frame(42, 8, 0, 0, &[0xEE; 6]);
+        let idle =
+            build_test_uslp_frame(42, 7, 2, xtce_decode::uslp_frame::USLP_FHP_IDLE, &[0xDD; 5]);
+        let frame2 = build_test_uslp_frame(
+            42,
+            7,
+            3,
+            xtce_decode::uslp_frame::USLP_FHP_NO_HEADER,
+            &space_pkt[8..14],
+        );
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&frame1);
+        stream.extend_from_slice(&wrong_vc);
+        stream.extend_from_slice(&wrong_map);
+        stream.extend_from_slice(&idle);
+        stream.extend_from_slice(&frame2);
+
+        let options = super::Options {
+            definition: std::path::Path::new("dummy.xml"),
+            packets: std::path::Path::new("dummy.bin"),
+            root: None,
+            skip_header_bytes: 0,
+            limit: None,
+            only: &[],
+            format: super::Format::Jsonl,
+            out: None,
+            show_raw: false,
+            no_summary: true,
+            tm_frame_len: None,
+            tm_fecf: false,
+            tm_vcid: None,
+            aos_frame_len: None,
+            aos_insert_zone: 0,
+            aos_ocf: false,
+            aos_fecf: false,
+            aos_vcid: None,
+            uslp: true,
+            uslp_insert_zone: 2,
+            uslp_fecf: true,
+            uslp_vcid: Some(42),
+            uslp_map_id: Some(7),
+        };
+
+        let mut out = Vec::new();
+        let counters =
+            super::decode_stream(&decoder, std::io::Cursor::new(stream), &mut out, &options)
+                .expect("USLP frame stream decodes end-to-end");
 
         assert_eq!(counters.total, 1);
         assert_eq!(counters.decoded, 1);

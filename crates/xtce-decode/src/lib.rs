@@ -69,6 +69,7 @@ mod decoder;
 pub mod error;
 pub mod time;
 pub mod tm_frame;
+pub mod uslp_frame;
 pub mod value;
 
 pub use aos_frame::{AosFrameConfig, AosFrameError, AosFrameHeader, AosFrameReassembler};
@@ -77,5 +78,8 @@ pub use ccsds::{FramingError, PacketIter, PacketReadError, PacketReader, SpacePa
 pub use decoder::Decoder;
 pub use error::DecodeError;
 pub use tm_frame::{TmFrameConfig, TmFrameError, TmFrameHeader, TmFrameReassembler};
+pub use uslp_frame::{
+    UslpFrameConfig, UslpFrameError, UslpFrameHeader, UslpFrameReassembler, UslpTfdfHeader,
+};
 pub use value::{DecodedPacket, EngValue, ParameterValue, RawValue};
 pub use xtce_model::AlarmLevel;
