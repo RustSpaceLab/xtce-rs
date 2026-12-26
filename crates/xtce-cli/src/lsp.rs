@@ -18,7 +18,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, Write};
 
 use xtce_model::{ByteOrder, DataEncoding, TypeKind, XtceDb};
 
@@ -76,7 +76,7 @@ pub struct LspServer {
 pub fn run_stdio() -> Result<(), Box<dyn std::error::Error>> {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    let mut reader = BufReader::new(stdin.lock());
+    let mut reader = stdin.lock();
     let mut writer = stdout.lock();
     let mut server = LspServer::default();
     server.serve(&mut reader, &mut writer)

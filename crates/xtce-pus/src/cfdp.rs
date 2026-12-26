@@ -1119,14 +1119,26 @@ impl<'a> NakPdu<'a> {
                 got: out.len(),
             });
         }
-        out[0] = CfdpDirective::Nak as u8;
-        out[1..5].copy_from_slice(&start_of_scope.to_be_bytes());
-        out[5..9].copy_from_slice(&end_of_scope.to_be_bytes());
-        let mut cursor = Self::MIN_DATA_FIELD_LEN;
+        let Some((header, mut rest)) = out.split_at_mut_checked(Self::MIN_DATA_FIELD_LEN) else {
+            return Err(CfdpError::BufferTooShort {
+                needed,
+                got: out.len(),
+            });
+        };
+        let [s0, s1, s2, s3] = start_of_scope.to_be_bytes();
+        let [e0, e1, e2, e3] = end_of_scope.to_be_bytes();
+        header.copy_from_slice(&[CfdpDirective::Nak as u8, s0, s1, s2, s3, e0, e1, e2, e3]);
         for &(start, end) in segments {
-            out[cursor..cursor + 4].copy_from_slice(&start.to_be_bytes());
-            out[cursor + 4..cursor + 8].copy_from_slice(&end.to_be_bytes());
-            cursor += Self::SEGMENT_ENTRY_LEN;
+            let Some((entry, next)) = rest.split_at_mut_checked(Self::SEGMENT_ENTRY_LEN) else {
+                return Err(CfdpError::BufferTooShort {
+                    needed,
+                    got: out.len(),
+                });
+            };
+            let [a0, a1, a2, a3] = start.to_be_bytes();
+            let [b0, b1, b2, b3] = end.to_be_bytes();
+            entry.copy_from_slice(&[a0, a1, a2, a3, b0, b1, b2, b3]);
+            rest = next;
         }
         Ok(needed)
     }

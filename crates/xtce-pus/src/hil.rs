@@ -128,9 +128,11 @@ impl PusResponder {
 
         let packet = match PusPacket::parse(tc_frame) {
             Ok(pkt) => pkt,
-            Err(PusError::CrcMismatch { expected, .. }) if tc_frame.len() >= 4 => {
-                let req_id =
-                    u32::from_be_bytes([tc_frame[0], tc_frame[1], tc_frame[2], tc_frame[3]]);
+            Err(PusError::CrcMismatch { expected, computed }) => {
+                let [r0, r1, r2, r3, ..] = *tc_frame else {
+                    return Err(PusError::CrcMismatch { expected, computed });
+                };
+                let req_id = u32::from_be_bytes([r0, r1, r2, r3]);
                 self.push_tm_1_2(
                     req_id,
                     ERR_CODE_CRC_MISMATCH,
@@ -297,53 +299,71 @@ impl PusResponder {
         max_slots: usize,
     ) -> Result<bool, PusError> {
         match subtype {
-            2 if app_data.len() >= 5 => {
-                let mem_id = app_data[0];
-                let addr = u32::from_be_bytes([app_data[1], app_data[2], app_data[3], app_data[4]])
-                    as usize;
-                let data = &app_data[5..];
-                if mem_id != 1 || addr + data.len() > OBC_SCRATCHPAD_LEN {
+            2 => {
+                let [mem_id, a0, a1, a2, a3, data @ ..] = app_data else {
+                    return Ok(false);
+                };
+                let addr = u32::from_be_bytes([*a0, *a1, *a2, *a3]) as usize;
+                let Some(end) = addr.checked_add(data.len()) else {
+                    return Ok(false);
+                };
+                if *mem_id != 1 {
                     return Ok(false);
                 }
-                self.scratchpad[addr..addr + data.len()].copy_from_slice(data);
+                let Some(dst) = self.scratchpad.get_mut(addr..end) else {
+                    return Ok(false);
+                };
+                dst.copy_from_slice(data);
                 Ok(true)
             }
-            5 if app_data.len() >= 7 => {
-                let mem_id = app_data[0];
-                let addr = u32::from_be_bytes([app_data[1], app_data[2], app_data[3], app_data[4]])
-                    as usize;
-                let len = u16::from_be_bytes([app_data[5], app_data[6]]) as usize;
-                if mem_id != 1 || addr + len > OBC_SCRATCHPAD_LEN || len > 32 {
+            5 => {
+                let [mem_id, a0, a1, a2, a3, l0, l1, ..] = app_data else {
+                    return Ok(false);
+                };
+                let addr = u32::from_be_bytes([*a0, *a1, *a2, *a3]) as usize;
+                let len = u16::from_be_bytes([*l0, *l1]) as usize;
+                let Some(end) = addr.checked_add(len) else {
+                    return Ok(false);
+                };
+                if *mem_id != 1 || len > 32 {
                     return Ok(false);
                 }
+                let Some(src) = self.scratchpad.get(addr..end) else {
+                    return Ok(false);
+                };
                 let mut report = [0u8; 37];
-                report[..5].copy_from_slice(&app_data[..5]);
-                report[5..5 + len].copy_from_slice(&self.scratchpad[addr..addr + len]);
-                self.emit_frame(
-                    6,
-                    6,
-                    &report[..5 + len],
-                    out_frames,
-                    out_lens,
-                    count,
-                    max_slots,
-                )?;
+                let Some(hdr_dst) = report.get_mut(..5) else {
+                    return Ok(false);
+                };
+                hdr_dst.copy_from_slice(&[*mem_id, *a0, *a1, *a2, *a3]);
+                let Some(data_dst) = report.get_mut(5..5 + src.len()) else {
+                    return Ok(false);
+                };
+                data_dst.copy_from_slice(src);
+                let Some(payload) = report.get(..5 + src.len()) else {
+                    return Ok(false);
+                };
+                self.emit_frame(6, 6, payload, out_frames, out_lens, count, max_slots)?;
                 Ok(true)
             }
-            9 if app_data.len() >= 7 => {
-                let mem_id = app_data[0];
-                let addr = u32::from_be_bytes([app_data[1], app_data[2], app_data[3], app_data[4]])
-                    as usize;
-                let len = u16::from_be_bytes([app_data[5], app_data[6]]) as usize;
-                if mem_id != 1 || addr + len > OBC_SCRATCHPAD_LEN {
+            9 => {
+                let [mem_id, a0, a1, a2, a3, l0, l1, ..] = app_data else {
+                    return Ok(false);
+                };
+                let addr = u32::from_be_bytes([*a0, *a1, *a2, *a3]) as usize;
+                let len = u16::from_be_bytes([*l0, *l1]) as usize;
+                let Some(end) = addr.checked_add(len) else {
+                    return Ok(false);
+                };
+                if *mem_id != 1 {
                     return Ok(false);
                 }
-                let checksum = crc16_ccitt(&self.scratchpad[addr..addr + len]);
-                let crc_bytes = checksum.to_be_bytes();
-                let mut report = [0u8; 9];
-                report[..7].copy_from_slice(&app_data[..7]);
-                report[7] = crc_bytes[0];
-                report[8] = crc_bytes[1];
+                let Some(src) = self.scratchpad.get(addr..end) else {
+                    return Ok(false);
+                };
+                let checksum = crc16_ccitt(src);
+                let [c0, c1] = checksum.to_be_bytes();
+                let report = [*mem_id, *a0, *a1, *a2, *a3, *l0, *l1, c0, c1];
                 self.emit_frame(6, 10, &report, out_frames, out_lens, count, max_slots)?;
                 Ok(true)
             }
@@ -554,21 +574,19 @@ impl PusResponder {
         count: &mut usize,
         max_slots: usize,
     ) -> Result<(), PusError> {
+        let [id0, id1] = event_id.to_be_bytes();
         let mut buf = [0u8; 16];
-        let id = event_id.to_be_bytes();
-        buf[0] = id[0];
-        buf[1] = id[1];
-        let copy_len = aux.len().min(buf.len() - 2);
-        buf[2..2 + copy_len].copy_from_slice(&aux[..copy_len]);
-        self.emit_frame(
-            5,
-            subtype,
-            &buf[..2 + copy_len],
-            out_frames,
-            out_lens,
-            count,
-            max_slots,
-        )
+        buf[0] = id0;
+        buf[1] = id1;
+        let max_aux = buf.len() - 2;
+        let copy_len = aux.len().min(max_aux);
+        if let (Some(dst), Some(src)) = (buf.get_mut(2..2 + copy_len), aux.get(..copy_len)) {
+            dst.copy_from_slice(src);
+        }
+        let Some(payload) = buf.get(..2 + copy_len) else {
+            return Ok(());
+        };
+        self.emit_frame(5, subtype, payload, out_frames, out_lens, count, max_slots)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -602,9 +620,21 @@ impl PusResponder {
             },
         };
 
-        let len = encode_tm(&params, app_data, &mut out_frames[*count])?;
-        out_lens[*count] = len;
-        *count += 1;
+        let Some(frame_slot) = out_frames.get_mut(*count) else {
+            return Err(PusError::BufferTooSmall {
+                required: count.saturating_add(1),
+                available: max_slots,
+            });
+        };
+        let Some(len_slot) = out_lens.get_mut(*count) else {
+            return Err(PusError::BufferTooSmall {
+                required: count.saturating_add(1),
+                available: max_slots,
+            });
+        };
+        let len = encode_tm(&params, app_data, frame_slot)?;
+        *len_slot = len;
+        *count = count.saturating_add(1);
         self.tm_seq_count = (self.tm_seq_count + 1) & 0x3FFF;
         self.msg_counter = self.msg_counter.wrapping_add(1);
         Ok(())
