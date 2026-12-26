@@ -3873,19 +3873,17 @@ mod tests {
 
     #[test]
     fn simulate_cadu_rs255_223_recovers_16_and_rejects_17_errors() {
-        for errors in [0u32, 8, 16] {
+        for (errors, expected_injected, expected_corrected) in [
+            (0u32, "\"injected_errors\":0", "\"corrected_errors\":0"),
+            (8, "\"injected_errors\":8", "\"corrected_errors\":8"),
+            (16, "\"injected_errors\":16", "\"corrected_errors\":16"),
+        ] {
             let json = simulate_cadu_rs255_223_to_json(errors).expect("CADU RS simulation");
             assert!(json.contains("\"ok\":true"), "got: {json}");
             assert!(json.contains("\"cadu_len\":259"), "got: {json}");
             assert!(json.contains("\"asm_hex\":\"1ACFFC1D\""), "got: {json}");
-            assert!(
-                json.contains(&format!("\"injected_errors\":{errors}")),
-                "got: {json}"
-            );
-            assert!(
-                json.contains(&format!("\"corrected_errors\":{errors}")),
-                "got: {json}"
-            );
+            assert!(json.contains(expected_injected), "got: {json}");
+            assert!(json.contains(expected_corrected), "got: {json}");
             assert!(json.contains("\"recovered\":true"), "got: {json}");
             assert!(json.contains("\"payload_exact_match\":true"), "got: {json}");
             assert!(json.contains("\"status\":\"CORRECTED_OK\""), "got: {json}");
