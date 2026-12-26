@@ -897,13 +897,13 @@ impl GhashState {
     fn update(&mut self, mut data: &[u8]) {
         if self.buf_len > 0 {
             let take = 16usize.saturating_sub(self.buf_len).min(data.len());
-            if let (Some(dst), Some(src)) = (
-                self.buf
-                    .get_mut(self.buf_len..self.buf_len.saturating_add(take)),
-                data.get(..take),
-            ) {
-                dst.copy_from_slice(src);
-                self.buf_len = self.buf_len.saturating_add(take);
+            if let (Some(dst), Some(src)) = (self.buf.get_mut(self.buf_len..), data.get(..take)) {
+                let mut copied = 0usize;
+                for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                    *d = s;
+                    copied += 1;
+                }
+                self.buf_len = self.buf_len.saturating_add(copied);
             }
             data = data.get(take..).unwrap_or(&[]);
             if self.buf_len < 16 {
@@ -920,10 +920,12 @@ impl GhashState {
             }
         }
         let rem = chunks.remainder();
-        if let Some(dst) = self.buf.get_mut(..rem.len()) {
-            dst.copy_from_slice(rem);
-            self.buf_len = rem.len();
+        let mut copied = 0usize;
+        for (d, &s) in self.buf.iter_mut().zip(rem.iter()) {
+            *d = s;
+            copied += 1;
         }
+        self.buf_len = copied;
     }
 
     const fn flush_padded(&mut self) {

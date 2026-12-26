@@ -58,34 +58,22 @@ pub const fn compute_mac_tag(key: &[u8; AUTH_KEY_LEN], counter: u32, data: &[u8]
     sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
     v0 ^= counter_word;
 
-    let len = data.len();
-    let full_chunks = len / 8;
-    let mut i = 0usize;
-    while i < full_chunks {
-        let base = i * 8;
-        let m = u64::from_le_bytes([
-            data[base],
-            data[base + 1],
-            data[base + 2],
-            data[base + 3],
-            data[base + 4],
-            data[base + 5],
-            data[base + 6],
-            data[base + 7],
-        ]);
+    let mut rem = data;
+    while let [b0, b1, b2, b3, b4, b5, b6, b7, rest @ ..] = rem {
+        let m = u64::from_le_bytes([*b0, *b1, *b2, *b3, *b4, *b5, *b6, *b7]);
         v3 ^= m;
         sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
         sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
         v0 ^= m;
-        i += 1;
+        rem = rest;
     }
 
-    let mut tail = ((len & 0xFF) as u64) << 56;
-    let rem_start = full_chunks * 8;
-    let mut r = 0usize;
-    while rem_start + r < len {
-        tail |= (data[rem_start + r] as u64) << (r * 8);
-        r += 1;
+    let mut tail = ((data.len() & 0xFF) as u64) << 56;
+    let mut shift = 0u32;
+    while let Some((&b, rest)) = rem.split_first() {
+        tail |= (b as u64) << shift;
+        shift += 8;
+        rem = rest;
     }
 
     v3 ^= tail;
@@ -168,14 +156,18 @@ impl TcSecurityGate {
         &mut self,
         signed_app_data: &'a [u8],
     ) -> Result<&'a [u8], SecurityError> {
-        if signed_app_data.len() < TC_AUTH_TRAILER_LEN {
+        let Some(split) = signed_app_data.len().checked_sub(TC_AUTH_TRAILER_LEN) else {
             return Err(SecurityError::MissingTrailer);
-        }
-        let split = signed_app_data.len() - TC_AUTH_TRAILER_LEN;
-        let payload = &signed_app_data[..split];
-        let trailer = &signed_app_data[split..];
+        };
+        let Some((payload, trailer)) = signed_app_data.split_at_checked(split) else {
+            return Err(SecurityError::MissingTrailer);
+        };
+        let Ok(trailer_arr) = <&[u8; TC_AUTH_TRAILER_LEN]>::try_from(trailer) else {
+            return Err(SecurityError::MissingTrailer);
+        };
+        let [c0, c1, c2, c3, t0, t1, t2, t3, t4, t5, t6, t7] = *trailer_arr;
 
-        let counter = u32::from_be_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+        let counter = u32::from_be_bytes([c0, c1, c2, c3]);
         if counter <= self.last_counter {
             return Err(SecurityError::ReplayAttack {
                 received: counter,
@@ -183,13 +175,16 @@ impl TcSecurityGate {
             });
         }
 
-        let expected_tag = compute_mac_tag(&self.key, counter, payload).to_be_bytes();
-        let mut diff = 0u8;
-        let mut i = 0usize;
-        while i < 8 {
-            diff |= trailer[4 + i] ^ expected_tag[i];
-            i += 1;
-        }
+        let [e0, e1, e2, e3, e4, e5, e6, e7] =
+            compute_mac_tag(&self.key, counter, payload).to_be_bytes();
+        let diff = (t0 ^ e0)
+            | (t1 ^ e1)
+            | (t2 ^ e2)
+            | (t3 ^ e3)
+            | (t4 ^ e4)
+            | (t5 ^ e5)
+            | (t6 ^ e6)
+            | (t7 ^ e7);
 
         if diff != 0 {
             return Err(SecurityError::InvalidMacTag);

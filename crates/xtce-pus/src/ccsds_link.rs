@@ -398,17 +398,46 @@ impl<'a> TcTransferFrame<'a> {
             if computed != 0 {
                 return Err(LinkError::FecfMismatch { computed });
             }
-            let data_end = bytes.len() - TC_FECF_LEN;
-            let fecf = u16::from_be_bytes([bytes[data_end], bytes[data_end + 1]]);
+            let Some((_, after_hdr)) = bytes.split_at_checked(TC_PRIMARY_HEADER_LEN) else {
+                return Err(LinkError::FrameTooShort {
+                    actual: bytes.len(),
+                    minimum,
+                });
+            };
+            let Some(data_len) = after_hdr.len().checked_sub(TC_FECF_LEN) else {
+                return Err(LinkError::FrameTooShort {
+                    actual: bytes.len(),
+                    minimum,
+                });
+            };
+            let Some((data, fecf_bytes)) = after_hdr.split_at_checked(data_len) else {
+                return Err(LinkError::FrameTooShort {
+                    actual: bytes.len(),
+                    minimum,
+                });
+            };
+            let Ok(fecf_arr) = <&[u8; TC_FECF_LEN]>::try_from(fecf_bytes) else {
+                return Err(LinkError::FrameTooShort {
+                    actual: bytes.len(),
+                    minimum,
+                });
+            };
+            let fecf = u16::from_be_bytes(*fecf_arr);
             Ok(Self {
                 header,
-                data: &bytes[TC_PRIMARY_HEADER_LEN..data_end],
+                data,
                 fecf: Some(fecf),
             })
         } else {
+            let Some((_, data)) = bytes.split_at_checked(TC_PRIMARY_HEADER_LEN) else {
+                return Err(LinkError::FrameTooShort {
+                    actual: bytes.len(),
+                    minimum,
+                });
+            };
             Ok(Self {
                 header,
-                data: &bytes[TC_PRIMARY_HEADER_LEN..],
+                data,
                 fecf: None,
             })
         }
@@ -465,15 +494,39 @@ pub fn encode_tc_frame(
     };
     let mut hdr_bytes = [0u8; TC_PRIMARY_HEADER_LEN];
     wire_header.encode(&mut hdr_bytes)?;
-    out[..TC_PRIMARY_HEADER_LEN].copy_from_slice(&hdr_bytes);
-    out[TC_PRIMARY_HEADER_LEN..TC_PRIMARY_HEADER_LEN + data.len()].copy_from_slice(data);
+    let crc_end = TC_PRIMARY_HEADER_LEN + data.len();
+    let Some((frame_body, tail)) = out.split_at_mut_checked(crc_end) else {
+        return Err(LinkError::BufferTooShort {
+            needed: total_len,
+            got: out.len(),
+        });
+    };
+    let Some((hdr_dst, data_dst)) = frame_body.split_at_mut_checked(TC_PRIMARY_HEADER_LEN) else {
+        return Err(LinkError::BufferTooShort {
+            needed: total_len,
+            got: out.len(),
+        });
+    };
+    hdr_dst.copy_from_slice(&hdr_bytes);
+    if let Some(dst) = data_dst.get_mut(..data.len()) {
+        dst.copy_from_slice(data);
+    } else {
+        return Err(LinkError::BufferTooShort {
+            needed: total_len,
+            got: out.len(),
+        });
+    }
 
     if include_fecf {
-        let crc_end = TC_PRIMARY_HEADER_LEN + data.len();
-        let crc = crc16_ccitt(&out[..crc_end]);
-        let [hi, lo] = crc.to_be_bytes();
-        out[crc_end] = hi;
-        out[crc_end + 1] = lo;
+        let crc = crc16_ccitt(frame_body);
+        let fecf_bytes = crc.to_be_bytes();
+        let Some(fecf_dst) = tail.get_mut(..TC_FECF_LEN) else {
+            return Err(LinkError::BufferTooShort {
+                needed: total_len,
+                got: out.len(),
+            });
+        };
+        fecf_dst.copy_from_slice(&fecf_bytes);
     }
 
     Ok(total_len)
@@ -583,7 +636,10 @@ pub fn bch63_56_decode(codeblock: &mut [u8; BCH_CODEBLOCK_LEN]) -> Result<bool, 
 
     let byte_idx = usize::from(err_pos) / 8;
     let bit_shift = 7 - (usize::from(err_pos) % 8);
-    codeblock[byte_idx] ^= 1u8 << bit_shift;
+    let Some(byte) = codeblock.get_mut(byte_idx) else {
+        return Err(LinkError::BchUncorrectable);
+    };
+    *byte ^= 1u8 << bit_shift;
     Ok(true)
 }
 
@@ -609,22 +665,84 @@ pub fn encode_cltu(tc_frame: &[u8], out: &mut [u8]) -> Result<usize, LinkError> 
         });
     }
 
-    let mut pos = 0usize;
-    out[pos..pos + CLTU_START_SEQ.len()].copy_from_slice(&CLTU_START_SEQ);
-    pos += CLTU_START_SEQ.len();
+    let Some((start_dst, mut rest)) = out.split_at_mut_checked(CLTU_START_SEQ.len()) else {
+        return Err(LinkError::BufferTooShort {
+            needed,
+            got: out.len(),
+        });
+    };
+    start_dst.copy_from_slice(&CLTU_START_SEQ);
 
-    for block_idx in 0..num_blocks {
-        let src_start = block_idx * BCH_DATA_LEN;
-        let src_end = (src_start + BCH_DATA_LEN).min(tc_frame.len());
-        let mut data = [CLTU_FILL_BYTE; BCH_DATA_LEN];
-        data[..src_end - src_start].copy_from_slice(&tc_frame[src_start..src_end]);
-
-        out[pos..pos + BCH_DATA_LEN].copy_from_slice(&data);
-        out[pos + BCH_DATA_LEN] = bch63_56_parity(&data);
+    let mut pos = CLTU_START_SEQ.len();
+    let mut chunks = tc_frame.chunks_exact(BCH_DATA_LEN);
+    for chunk in &mut chunks {
+        let Ok(data) = <&[u8; BCH_DATA_LEN]>::try_from(chunk) else {
+            return Err(LinkError::BufferTooShort {
+                needed,
+                got: out.len(),
+            });
+        };
+        let Some((block_dst, next)) = rest.split_at_mut_checked(BCH_CODEBLOCK_LEN) else {
+            return Err(LinkError::BufferTooShort {
+                needed,
+                got: out.len(),
+            });
+        };
+        let Ok(block_arr) = <&mut [u8; BCH_CODEBLOCK_LEN]>::try_from(block_dst) else {
+            return Err(LinkError::BufferTooShort {
+                needed,
+                got: out.len(),
+            });
+        };
+        block_arr[0] = data[0];
+        block_arr[1] = data[1];
+        block_arr[2] = data[2];
+        block_arr[3] = data[3];
+        block_arr[4] = data[4];
+        block_arr[5] = data[5];
+        block_arr[6] = data[6];
+        block_arr[7] = bch63_56_parity(data);
         pos += BCH_CODEBLOCK_LEN;
+        rest = next;
     }
 
-    out[pos..pos + CLTU_TAIL_SEQ.len()].copy_from_slice(&CLTU_TAIL_SEQ);
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut data = [CLTU_FILL_BYTE; BCH_DATA_LEN];
+        for (dst, &src) in data.iter_mut().zip(rem.iter()) {
+            *dst = src;
+        }
+        let Some((block_dst, next)) = rest.split_at_mut_checked(BCH_CODEBLOCK_LEN) else {
+            return Err(LinkError::BufferTooShort {
+                needed,
+                got: out.len(),
+            });
+        };
+        let Ok(block_arr) = <&mut [u8; BCH_CODEBLOCK_LEN]>::try_from(block_dst) else {
+            return Err(LinkError::BufferTooShort {
+                needed,
+                got: out.len(),
+            });
+        };
+        block_arr[0] = data[0];
+        block_arr[1] = data[1];
+        block_arr[2] = data[2];
+        block_arr[3] = data[3];
+        block_arr[4] = data[4];
+        block_arr[5] = data[5];
+        block_arr[6] = data[6];
+        block_arr[7] = bch63_56_parity(&data);
+        pos += BCH_CODEBLOCK_LEN;
+        rest = next;
+    }
+
+    let Some(tail_dst) = rest.get_mut(..CLTU_TAIL_SEQ.len()) else {
+        return Err(LinkError::BufferTooShort {
+            needed,
+            got: out.len(),
+        });
+    };
+    tail_dst.copy_from_slice(&CLTU_TAIL_SEQ);
     pos += CLTU_TAIL_SEQ.len();
 
     Ok(pos)

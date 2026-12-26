@@ -63,7 +63,7 @@ pub struct Options<'a> {
 
 fn open_packet_source(packets: &Path) -> std::io::Result<Box<dyn Read>> {
     if packets.as_os_str() == "-" {
-        Ok(Box::new(std::io::BufReader::new(std::io::stdin())))
+        Ok(Box::new(std::io::stdin()))
     } else {
         let file = std::fs::File::open(packets)?;
         Ok(Box::new(std::io::BufReader::new(file)))
