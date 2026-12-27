@@ -45,8 +45,9 @@ pub use ccsds_link::{
 };
 pub use cfdp::{
     AckPdu, CFDP_FIXED_HEADER_LEN, CFDP_MAX_HEADER_LEN, CFDP_MIN_HEADER_LEN, CFDP_VERSION,
-    CfdpConditionCode, CfdpDirection, CfdpDirective, CfdpError, CfdpHeader, CfdpMode, CfdpPduType,
-    CfdpReceiver, EofPdu, FileDataPdu, FinishedPdu, MetadataPdu, NakPdu, cfdp_checksum,
+    CfdpClass2Phase, CfdpClass2Receiver, CfdpClass2Sender, CfdpConditionCode, CfdpDirection,
+    CfdpDirective, CfdpError, CfdpHeader, CfdpMode, CfdpPduType, CfdpReceiver, EofPdu, FileDataPdu,
+    FinishedPdu, MetadataPdu, NakPdu, cfdp_checksum,
 };
 pub use coding::{
     CADU_ASM, CADU_RS255_I5_LEN, CADU_RS255_LEN, CodingError, RS_FCR, RS_I5_CODEBLOCK_LEN,

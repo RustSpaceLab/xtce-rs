@@ -1,10 +1,11 @@
 //! `#![no_std]` implementation of **CCSDS 727.0-B-5** CFDP (CCSDS File Delivery Protocol)
-//! Class 1 (unacknowledged) and core Protocol Data Unit (PDU) codecs.
+//! Class 1 (unacknowledged), Class 2 (acknowledged), and core Protocol Data Unit (PDU) codecs.
 //!
 //! # Guarantees
 //!
-//! * **`#![no_std]` and zero heap allocations.** Every parser, encoder, checksum helper, and
-//!   [`CfdpReceiver`] operates purely on caller-supplied slices or fixed-size stack arrays.
+//! * **`#![no_std]` and zero heap allocations.** Every parser, encoder, checksum helper,
+//!   [`CfdpReceiver`], [`CfdpClass2Receiver`], and [`CfdpClass2Sender`] operates purely on
+//!   caller-supplied slices or fixed-size stack arrays.
 //! * **No `unsafe`, no panics.** All length and bounds checks return [`CfdpError`] cleanly.
 //! * **32-bit standard file sizes (`large_file_flag = false`).** PDUs with `large_file_flag`
 //!   set are rejected cleanly rather than mis-parsed.
@@ -1346,6 +1347,568 @@ impl<const MAX_FILE_BYTES: usize> CfdpReceiver<MAX_FILE_BYTES> {
     }
 }
 
+/// State machine phase for a CCSDS 727.0-B-5 CFDP Class 2 (acknowledged) receiver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CfdpClass2Phase {
+    /// Initial state before a [`MetadataPdu`] establishes the transaction.
+    AwaitingMetadata,
+    /// Metadata received; collecting [`FileDataPdu`] segments before [`EofPdu`].
+    ReceivingData,
+    /// [`EofPdu`] received with missing byte ranges still awaiting retransmission.
+    AwaitingNakRetransmit,
+    /// All bytes verified against the EOF checksum; [`FinishedPdu`] emitted, awaiting `ACK(Finished)`.
+    AwaitingFinishedAck,
+    /// `ACK(Finished)` received; transaction closed successfully.
+    Complete,
+    /// Validation failed (such as checksum mismatch); transaction terminated in error.
+    Failed,
+}
+
+/// Fixed-capacity, zero-allocation CFDP Class 2 (acknowledged) file receiver.
+///
+/// Tracks received contiguous byte intervals in a fixed-size sorted array
+/// (`[(u32, u32); MAX_SEGMENTS]`), coalescing overlapping and adjacent segments without heap
+/// allocation or unchecked indexing. Generates missing-range lists for [`NakPdu`], emits
+/// [`AckPdu`] for EOF, validates the CCSDS modular checksum once complete, emits [`FinishedPdu`],
+/// and transitions to [`CfdpClass2Phase::Complete`] upon receiving `ACK(Finished)`.
+#[derive(Clone, Debug)]
+pub struct CfdpClass2Receiver<const MAX_FILE_BYTES: usize, const MAX_SEGMENTS: usize> {
+    buffer: [u8; MAX_FILE_BYTES],
+    segments: [(u32, u32); MAX_SEGMENTS],
+    segment_count: usize,
+    expected_size: u32,
+    expected_checksum: u32,
+    eof_received: bool,
+    phase: CfdpClass2Phase,
+}
+
+impl<const MAX_FILE_BYTES: usize, const MAX_SEGMENTS: usize> Default
+    for CfdpClass2Receiver<MAX_FILE_BYTES, MAX_SEGMENTS>
+{
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const MAX_FILE_BYTES: usize, const MAX_SEGMENTS: usize>
+    CfdpClass2Receiver<MAX_FILE_BYTES, MAX_SEGMENTS>
+{
+    /// Creates a new empty CFDP Class 2 receiver in [`CfdpClass2Phase::AwaitingMetadata`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            buffer: [0u8; MAX_FILE_BYTES],
+            segments: [(0, 0); MAX_SEGMENTS],
+            segment_count: 0,
+            expected_size: 0,
+            expected_checksum: 0,
+            eof_received: false,
+            phase: CfdpClass2Phase::AwaitingMetadata,
+        }
+    }
+
+    /// Returns the current Class 2 receiver state machine phase.
+    #[must_use]
+    pub const fn phase(&self) -> CfdpClass2Phase {
+        self.phase
+    }
+
+    /// Returns the expected file size in octets declared by the transaction metadata.
+    #[must_use]
+    pub const fn expected_size(&self) -> u32 {
+        self.expected_size
+    }
+
+    /// Returns `true` once `ACK(Finished)` has completed the transaction.
+    #[must_use]
+    pub const fn is_complete(&self) -> bool {
+        matches!(self.phase, CfdpClass2Phase::Complete)
+    }
+
+    /// Returns the active received file slice (`0..expected_size`).
+    #[must_use]
+    pub fn file_bytes(&self) -> &[u8] {
+        let len = usize::try_from(self.expected_size).unwrap_or(MAX_FILE_BYTES);
+        self.buffer.get(..len).unwrap_or(&[])
+    }
+
+    /// Returns the number of disjoint coalesced byte intervals currently tracked.
+    #[must_use]
+    pub const fn segment_count(&self) -> usize {
+        self.segment_count
+    }
+
+    /// Starts a Class 2 transaction using the file size declared in `meta`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CfdpError::FileTooLarge`] if `meta.file_size` exceeds `MAX_FILE_BYTES`.
+    pub fn ingest_metadata(&mut self, meta: &MetadataPdu<'_>) -> Result<(), CfdpError> {
+        let size = usize::try_from(meta.file_size).map_err(|_| CfdpError::FileTooLarge {
+            size: usize::MAX,
+            max: MAX_FILE_BYTES,
+        })?;
+        if size > MAX_FILE_BYTES {
+            return Err(CfdpError::FileTooLarge {
+                size,
+                max: MAX_FILE_BYTES,
+            });
+        }
+        let prev_size = usize::try_from(self.expected_size).unwrap_or(MAX_FILE_BYTES);
+        let clear_len = prev_size.max(size).min(MAX_FILE_BYTES);
+        if let Some(buf) = self.buffer.get_mut(..clear_len) {
+            buf.fill(0);
+        }
+        self.segments = [(0, 0); MAX_SEGMENTS];
+        self.segment_count = 0;
+        self.expected_size = meta.file_size;
+        self.expected_checksum = 0;
+        self.eof_received = false;
+        self.phase = CfdpClass2Phase::ReceivingData;
+        Ok(())
+    }
+
+    /// Ingests a [`FileDataPdu`] segment, copying bytes safely and coalescing its interval.
+    ///
+    /// Duplicate and overlapping segments are handled idempotently. Zero-length payloads are
+    /// accepted as no-ops once bounds are validated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CfdpError::MissingMetadata`] if no metadata has been ingested yet,
+    /// [`CfdpError::OffsetOutOfBounds`] if the segment overflows or exceeds `expected_size`, or
+    /// [`CfdpError::InvalidSegmentCount`] if inserting a disjoint interval exceeds `MAX_SEGMENTS`.
+    pub fn ingest_file_data(&mut self, fd: &FileDataPdu<'_>) -> Result<(), CfdpError> {
+        if self.phase == CfdpClass2Phase::AwaitingMetadata {
+            return Err(CfdpError::MissingMetadata);
+        }
+        let max_usize = usize::try_from(self.expected_size).unwrap_or(MAX_FILE_BYTES);
+        let offset = usize::try_from(fd.offset).map_err(|_| CfdpError::OffsetOutOfBounds {
+            offset: usize::MAX,
+            len: fd.data.len(),
+            max: max_usize,
+        })?;
+        let end_usize = offset
+            .checked_add(fd.data.len())
+            .ok_or(CfdpError::OffsetOutOfBounds {
+                offset,
+                len: fd.data.len(),
+                max: max_usize,
+            })?;
+        if end_usize > max_usize || end_usize > self.buffer.len() {
+            return Err(CfdpError::OffsetOutOfBounds {
+                offset,
+                len: fd.data.len(),
+                max: max_usize,
+            });
+        }
+        let data_len_u32 =
+            u32::try_from(fd.data.len()).map_err(|_| CfdpError::OffsetOutOfBounds {
+                offset,
+                len: fd.data.len(),
+                max: max_usize,
+            })?;
+        let end_u32 = fd
+            .offset
+            .checked_add(data_len_u32)
+            .ok_or(CfdpError::OffsetOutOfBounds {
+                offset,
+                len: fd.data.len(),
+                max: max_usize,
+            })?;
+        if matches!(
+            self.phase,
+            CfdpClass2Phase::AwaitingFinishedAck
+                | CfdpClass2Phase::Complete
+                | CfdpClass2Phase::Failed
+        ) {
+            return Ok(());
+        }
+        if fd.data.is_empty() {
+            return Ok(());
+        }
+        self.record_segment(fd.offset, end_u32)?;
+        let dst = self
+            .buffer
+            .get_mut(offset..end_usize)
+            .ok_or(CfdpError::OffsetOutOfBounds {
+                offset,
+                len: fd.data.len(),
+                max: max_usize,
+            })?;
+        if dst.len() != fd.data.len() {
+            return Err(CfdpError::OffsetOutOfBounds {
+                offset,
+                len: fd.data.len(),
+                max: max_usize,
+            });
+        }
+        dst.copy_from_slice(fd.data);
+        Ok(())
+    }
+
+    /// Processes an [`EofPdu`], records its size/checksum, and returns an `ACK(EOF)` PDU.
+    ///
+    /// Transitions to [`CfdpClass2Phase::AwaitingNakRetransmit`] when missing byte ranges
+    /// remain; otherwise preserves the current phase (allowing [`Self::try_complete`] to verify
+    /// the checksum and emit [`FinishedPdu`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CfdpError::MissingMetadata`] if no metadata has been ingested yet, or
+    /// [`CfdpError::FileSizeMismatch`] if `eof.file_size` disagrees with `expected_size`.
+    pub fn ingest_eof(&mut self, eof: &EofPdu) -> Result<AckPdu, CfdpError> {
+        if self.phase == CfdpClass2Phase::AwaitingMetadata {
+            return Err(CfdpError::MissingMetadata);
+        }
+        if eof.file_size != self.expected_size {
+            return Err(CfdpError::FileSizeMismatch {
+                expected: usize::try_from(self.expected_size).unwrap_or(MAX_FILE_BYTES),
+                actual: usize::try_from(eof.file_size).unwrap_or(usize::MAX),
+            });
+        }
+        self.expected_checksum = eof.checksum;
+        self.eof_received = true;
+        if self.has_missing_segments()
+            && matches!(
+                self.phase,
+                CfdpClass2Phase::ReceivingData | CfdpClass2Phase::AwaitingNakRetransmit
+            )
+        {
+            self.phase = CfdpClass2Phase::AwaitingNakRetransmit;
+        }
+        let transaction_status = if self.phase == CfdpClass2Phase::Complete {
+            2
+        } else {
+            1
+        };
+        Ok(AckPdu {
+            directive_code: CfdpDirective::Eof as u8,
+            directive_subtype: 0,
+            condition_code: eof.condition_code & 0x0F,
+            transaction_status,
+        })
+    }
+
+    /// Writes missing `[start, end)` byte gaps within `0..expected_size` into `out`.
+    ///
+    /// Returns the number of gap entries written, suitable for passing directly to
+    /// [`NakPdu::encode_with_segments`].
+    pub fn collect_missing_segments(&self, out: &mut [(u32, u32)]) -> usize {
+        if self.phase == CfdpClass2Phase::AwaitingMetadata
+            || self.expected_size == 0
+            || out.is_empty()
+        {
+            return 0;
+        }
+        let mut written = 0usize;
+        let mut cursor = 0u32;
+        for i in 0..self.segment_count {
+            let Some(&(seg_start, seg_end)) = self.segments.get(i) else {
+                break;
+            };
+            if seg_start > cursor {
+                let Some(slot) = out.get_mut(written) else {
+                    return written;
+                };
+                *slot = (cursor, seg_start);
+                written = written.saturating_add(1);
+            }
+            if seg_end > cursor {
+                cursor = seg_end;
+            }
+        }
+        if cursor < self.expected_size {
+            if let Some(slot) = out.get_mut(written) {
+                *slot = (cursor, self.expected_size);
+                written = written.saturating_add(1);
+            }
+        }
+        written
+    }
+
+    /// Verifies the completed file once EOF and all byte segments have been received.
+    ///
+    /// Returns `Ok(None)` if EOF has not arrived yet or gaps remain. Once complete, checks the
+    /// CCSDS modular checksum against the EOF checksum; on match, transitions to
+    /// [`CfdpClass2Phase::AwaitingFinishedAck`] (unless already [`CfdpClass2Phase::Complete`])
+    /// and returns `Ok(Some(FinishedPdu))`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CfdpError::MissingMetadata`] if no metadata has been ingested yet, or
+    /// [`CfdpError::ChecksumMismatch`] (setting phase to [`CfdpClass2Phase::Failed`]) if the
+    /// computed checksum differs from the EOF checksum.
+    pub fn try_complete(&mut self) -> Result<Option<FinishedPdu>, CfdpError> {
+        if self.phase == CfdpClass2Phase::AwaitingMetadata {
+            return Err(CfdpError::MissingMetadata);
+        }
+        if !self.eof_received || self.has_missing_segments() {
+            return Ok(None);
+        }
+        let actual = cfdp_checksum(0, self.file_bytes());
+        if actual != self.expected_checksum {
+            self.phase = CfdpClass2Phase::Failed;
+            return Err(CfdpError::ChecksumMismatch {
+                expected: self.expected_checksum,
+                actual,
+            });
+        }
+        if self.phase != CfdpClass2Phase::Complete {
+            self.phase = CfdpClass2Phase::AwaitingFinishedAck;
+        }
+        Ok(Some(FinishedPdu {
+            condition_code: CfdpConditionCode::NoError as u8,
+            delivery_code: false,
+            file_status: 2,
+        }))
+    }
+
+    /// Processes an `ACK(Finished)` PDU, completing the receiver transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CfdpError::InvalidAckDirective`] if `ack.directive_code` is not
+    /// [`CfdpDirective::Finished`], or [`CfdpError::MissingMetadata`] if no metadata has been
+    /// ingested yet.
+    pub fn ingest_finished_ack(&mut self, ack: &AckPdu) -> Result<(), CfdpError> {
+        if ack.directive_code != CfdpDirective::Finished as u8 {
+            return Err(CfdpError::InvalidAckDirective {
+                code: ack.directive_code,
+            });
+        }
+        if self.phase == CfdpClass2Phase::AwaitingMetadata {
+            return Err(CfdpError::MissingMetadata);
+        }
+        if matches!(
+            self.phase,
+            CfdpClass2Phase::AwaitingFinishedAck | CfdpClass2Phase::Complete
+        ) {
+            self.phase = CfdpClass2Phase::Complete;
+        }
+        Ok(())
+    }
+
+    fn has_missing_segments(&self) -> bool {
+        if self.expected_size == 0 {
+            return false;
+        }
+        if self.segment_count != 1 {
+            return true;
+        }
+        !matches!(self.segments.first(), Some(&(0, end)) if end == self.expected_size)
+    }
+
+    fn record_segment(&mut self, start: u32, end: u32) -> Result<(), CfdpError> {
+        if start >= end {
+            return Ok(());
+        }
+
+        let mut insert_idx = 0usize;
+        while insert_idx < self.segment_count {
+            let Some(&(_, seg_end)) = self.segments.get(insert_idx) else {
+                break;
+            };
+            if seg_end >= start {
+                break;
+            }
+            insert_idx = insert_idx.saturating_add(1);
+        }
+
+        let mut merged_start = start;
+        let mut merged_end = end;
+        let mut merge_end_idx = insert_idx;
+        while merge_end_idx < self.segment_count {
+            let Some(&(seg_start, seg_end)) = self.segments.get(merge_end_idx) else {
+                break;
+            };
+            if seg_start > merged_end {
+                break;
+            }
+            merged_start = merged_start.min(seg_start);
+            merged_end = merged_end.max(seg_end);
+            merge_end_idx = merge_end_idx.saturating_add(1);
+        }
+
+        if merge_end_idx > insert_idx {
+            if let Some(slot) = self.segments.get_mut(insert_idx) {
+                *slot = (merged_start, merged_end);
+            }
+            let remove_count = merge_end_idx.saturating_sub(insert_idx).saturating_sub(1);
+            if remove_count > 0 {
+                let mut k = merge_end_idx;
+                while k < self.segment_count {
+                    let Some(&val) = self.segments.get(k) else {
+                        break;
+                    };
+                    if let Some(dst) = self.segments.get_mut(k.saturating_sub(remove_count)) {
+                        *dst = val;
+                    }
+                    k = k.saturating_add(1);
+                }
+                self.segment_count = self.segment_count.saturating_sub(remove_count);
+            }
+            return Ok(());
+        }
+
+        if self.segment_count >= MAX_SEGMENTS {
+            return Err(CfdpError::InvalidSegmentCount {
+                count: self.segment_count.saturating_add(1),
+            });
+        }
+
+        let mut k = self.segment_count;
+        while k > insert_idx {
+            let Some(&prev) = self.segments.get(k.saturating_sub(1)) else {
+                break;
+            };
+            if let Some(dst) = self.segments.get_mut(k) {
+                *dst = prev;
+            }
+            k = k.saturating_sub(1);
+        }
+        if let Some(slot) = self.segments.get_mut(insert_idx) {
+            *slot = (start, end);
+        }
+        self.segment_count = self.segment_count.saturating_add(1);
+        Ok(())
+    }
+}
+
+/// Zero-allocation CFDP Class 2 (acknowledged) file sender state tracker and NAK retransmitter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CfdpClass2Sender {
+    eof_acked: bool,
+    finished_received: bool,
+    complete: bool,
+}
+
+impl Default for CfdpClass2Sender {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CfdpClass2Sender {
+    /// Creates a new CFDP Class 2 sender tracker.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            eof_acked: false,
+            finished_received: false,
+            complete: false,
+        }
+    }
+
+    /// Returns `true` once `ACK(EOF)` has been received.
+    #[must_use]
+    pub const fn eof_acked(&self) -> bool {
+        self.eof_acked
+    }
+
+    /// Returns `true` once a [`FinishedPdu`] has been received.
+    #[must_use]
+    pub const fn finished_received(&self) -> bool {
+        self.finished_received
+    }
+
+    /// Returns `true` once the Class 2 transaction is complete on the sender side.
+    #[must_use]
+    pub const fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    /// Records receipt of an `ACK(EOF)` PDU.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CfdpError::InvalidAckDirective`] if `ack.directive_code` is not
+    /// [`CfdpDirective::Eof`].
+    pub fn ingest_eof_ack(&mut self, ack: &AckPdu) -> Result<(), CfdpError> {
+        if ack.directive_code != CfdpDirective::Eof as u8 {
+            return Err(CfdpError::InvalidAckDirective {
+                code: ack.directive_code,
+            });
+        }
+        self.eof_acked = true;
+        Ok(())
+    }
+
+    /// Records receipt of a [`FinishedPdu`] and returns the corresponding `ACK(Finished)` PDU.
+    ///
+    /// # Errors
+    ///
+    /// Currently infallible; returns `Result` to allow symmetric error handling in sender loops.
+    pub fn ingest_finished(&mut self, finished: &FinishedPdu) -> Result<AckPdu, CfdpError> {
+        self.finished_received = true;
+        self.complete = true;
+        Ok(AckPdu {
+            directive_code: CfdpDirective::Finished as u8,
+            directive_subtype: 1,
+            condition_code: finished.condition_code & 0x0F,
+            transaction_status: 2,
+        })
+    }
+
+    /// Encodes one [`FileDataPdu`] chunk covering `[start, next_offset)` of a NAK gap.
+    ///
+    /// Returns `(wire_len, next_offset)` so callers can loop until `next_offset >= end`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CfdpError::InvalidFileSize`] if `max_chunk == 0` or `next_offset` overflows `u32`,
+    /// [`CfdpError::OffsetOutOfBounds`] if `start..end` exceeds `file_data.len()` or `start > end`,
+    /// or propagates PDU encoding errors from [`FileDataPdu::encode_pdu`].
+    pub fn retransmit_gap(
+        file_data: &[u8],
+        start: u32,
+        end: u32,
+        max_chunk: usize,
+        hdr: &CfdpHeader,
+        out: &mut [u8],
+    ) -> Result<(usize, u32), CfdpError> {
+        if max_chunk == 0 {
+            return Err(CfdpError::InvalidFileSize { size: 0 });
+        }
+        let start_usize = usize::try_from(start).map_err(|_| CfdpError::OffsetOutOfBounds {
+            offset: usize::MAX,
+            len: 0,
+            max: file_data.len(),
+        })?;
+        let end_usize = usize::try_from(end).map_err(|_| CfdpError::OffsetOutOfBounds {
+            offset: start_usize,
+            len: usize::MAX,
+            max: file_data.len(),
+        })?;
+        if start > end || end_usize > file_data.len() {
+            return Err(CfdpError::OffsetOutOfBounds {
+                offset: start_usize,
+                len: end_usize.saturating_sub(start_usize),
+                max: file_data.len(),
+            });
+        }
+        if start == end {
+            return Ok((0, start));
+        }
+        let chunk_end = start_usize.saturating_add(max_chunk).min(end_usize);
+        let chunk = file_data
+            .get(start_usize..chunk_end)
+            .ok_or(CfdpError::OffsetOutOfBounds {
+                offset: start_usize,
+                len: chunk_end.saturating_sub(start_usize),
+                max: file_data.len(),
+            })?;
+        let next_offset =
+            u32::try_from(chunk_end).map_err(|_| CfdpError::InvalidFileSize { size: u32::MAX })?;
+        let fd = FileDataPdu {
+            offset: start,
+            data: chunk,
+        };
+        let wire_len = fd.encode_pdu(hdr, out)?;
+        Ok((wire_len, next_offset))
+    }
+}
+
 fn read_be_u64(bytes: &[u8]) -> u64 {
     let mut val = 0u64;
     for &b in bytes {
@@ -1735,5 +2298,382 @@ mod tests {
             let _ = NakPdu::parse(slice);
             let _ = cfdp_checksum(len as u32, slice);
         }
+    }
+
+    fn class2_header(direction: CfdpDirection) -> CfdpHeader {
+        CfdpHeader {
+            version: CFDP_VERSION,
+            pdu_type: CfdpPduType::FileDirective,
+            direction,
+            mode: CfdpMode::Acknowledged,
+            crc_flag: false,
+            large_file_flag: false,
+            data_field_len: 0,
+            segmentation_control: false,
+            entity_id_len: 2,
+            seq_num_len: 4,
+            source_entity_id: 0x0010,
+            transaction_seq_num: 42,
+            destination_entity_id: 0x0020,
+        }
+    }
+
+    #[test]
+    fn class2_round_trip_with_dropped_middle_chunk_nak_and_retransmit() {
+        let mut file_data = [0u8; 320];
+        for (i, b) in file_data.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(29)) ^ 0x5A) as u8;
+        }
+        let checksum = cfdp_checksum(0, &file_data);
+        let to_rx = class2_header(CfdpDirection::TowardReceiver);
+        let to_tx = class2_header(CfdpDirection::TowardSender);
+
+        let mut tx = CfdpClass2Sender::new();
+        let mut rx = CfdpClass2Receiver::<512, 16>::new();
+        assert_eq!(rx.phase(), CfdpClass2Phase::AwaitingMetadata);
+        assert!(!rx.is_complete());
+        assert!(!tx.is_complete());
+
+        let meta = MetadataPdu {
+            closure_requested: true,
+            checksum_type: 0,
+            file_size: file_data.len() as u32,
+            source_filename: b"flight.bin",
+            destination_filename: b"ground.bin",
+        };
+        rx.ingest_metadata(&meta).unwrap();
+        assert_eq!(rx.phase(), CfdpClass2Phase::ReceivingData);
+        assert_eq!(rx.expected_size(), file_data.len() as u32);
+
+        // Send chunks of 64 bytes, intentionally dropping chunk 2 [128..192).
+        let mut wire = [0u8; 256];
+        for chunk_idx in [0usize, 1, 3, 4] {
+            let start = chunk_idx * 64;
+            let end = start + 64;
+            let fd = FileDataPdu {
+                offset: start as u32,
+                data: &file_data[start..end],
+            };
+            let n = fd.encode_pdu(&to_rx, &mut wire).unwrap();
+            let (h, off) = CfdpHeader::parse(&wire[..n]).unwrap();
+            let parsed =
+                FileDataPdu::parse(&wire[off..off + usize::from(h.data_field_len)]).unwrap();
+            rx.ingest_file_data(&parsed).unwrap();
+        }
+
+        // EOF arrives before retransmit -> receiver emits ACK(EOF) and waits for NAK retransmit.
+        let eof = EofPdu {
+            condition_code: CfdpConditionCode::NoError as u8,
+            checksum,
+            file_size: file_data.len() as u32,
+        };
+        let ack_eof = rx.ingest_eof(&eof).unwrap();
+        assert_eq!(ack_eof.directive_code, CfdpDirective::Eof as u8);
+        assert_eq!(rx.phase(), CfdpClass2Phase::AwaitingNakRetransmit);
+        assert_eq!(rx.try_complete().unwrap(), None);
+
+        tx.ingest_eof_ack(&ack_eof).unwrap();
+        assert!(tx.eof_acked());
+        assert!(!tx.is_complete());
+
+        // Collect missing gaps and encode/parse NAK over the wire.
+        let mut gaps = [(0u32, 0u32); 8];
+        let gap_count = rx.collect_missing_segments(&mut gaps);
+        assert_eq!(gap_count, 1);
+        assert_eq!(gaps[0], (128, 192));
+
+        let mut nak_buf = [0u8; 64];
+        let nak_len = NakPdu::encode_with_segments(
+            0,
+            file_data.len() as u32,
+            &gaps[..gap_count],
+            &mut nak_buf,
+        )
+        .unwrap();
+        let nak = NakPdu::parse(&nak_buf[..nak_len]).unwrap();
+        assert_eq!(nak.segment_count(), 1);
+        let (gap_start, gap_end) = nak.segment(0).unwrap();
+
+        // Retransmit ONLY the missing gap in 24-byte chunks.
+        let mut cursor = gap_start;
+        let mut retransmit_pdus = 0usize;
+        while cursor < gap_end {
+            let (n, next) = CfdpClass2Sender::retransmit_gap(
+                &file_data, cursor, gap_end, 24, &to_rx, &mut wire,
+            )
+            .unwrap();
+            let (h, off) = CfdpHeader::parse(&wire[..n]).unwrap();
+            let parsed =
+                FileDataPdu::parse(&wire[off..off + usize::from(h.data_field_len)]).unwrap();
+            assert!(parsed.offset >= gap_start);
+            assert!(parsed.offset + parsed.data.len() as u32 <= gap_end);
+            rx.ingest_file_data(&parsed).unwrap();
+            cursor = next;
+            retransmit_pdus += 1;
+        }
+        assert_eq!(retransmit_pdus, 3); // 24 + 24 + 16 = 64 bytes
+        assert_eq!(rx.collect_missing_segments(&mut gaps), 0);
+
+        // Complete receiver -> FinishedPdu -> Sender ACK(Finished) -> Receiver Complete.
+        let finished = rx.try_complete().unwrap().expect("should emit FinishedPdu");
+        assert_eq!(finished.condition_code, CfdpConditionCode::NoError as u8);
+        assert!(!finished.delivery_code);
+        assert_eq!(finished.file_status, 2);
+        assert_eq!(rx.phase(), CfdpClass2Phase::AwaitingFinishedAck);
+
+        let mut fin_buf = [0u8; 64];
+        let fin_len = finished.encode_pdu(&to_tx, &mut fin_buf).unwrap();
+        let (fh, foff) = CfdpHeader::parse(&fin_buf[..fin_len]).unwrap();
+        let parsed_fin =
+            FinishedPdu::parse(&fin_buf[foff..foff + usize::from(fh.data_field_len)]).unwrap();
+
+        let ack_fin = tx.ingest_finished(&parsed_fin).unwrap();
+        assert!(tx.finished_received());
+        assert!(tx.is_complete());
+        assert_eq!(ack_fin.directive_code, CfdpDirective::Finished as u8);
+
+        rx.ingest_finished_ack(&ack_fin).unwrap();
+        assert!(rx.is_complete());
+        assert_eq!(rx.phase(), CfdpClass2Phase::Complete);
+        assert_eq!(rx.file_bytes(), &file_data[..]);
+        assert_eq!(cfdp_checksum(0, rx.file_bytes()), checksum);
+    }
+
+    #[test]
+    fn class2_multi_gap_nak_recovers_two_dropped_chunks() {
+        let mut file_data = [0u8; 250];
+        for (i, b) in file_data.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(7).wrapping_add(3);
+        }
+        let checksum = cfdp_checksum(0, &file_data);
+        let hdr = class2_header(CfdpDirection::TowardReceiver);
+
+        let mut rx = CfdpClass2Receiver::<256, 8>::new();
+        rx.ingest_metadata(&MetadataPdu {
+            closure_requested: false,
+            checksum_type: 0,
+            file_size: file_data.len() as u32,
+            source_filename: b"a",
+            destination_filename: b"b",
+        })
+        .unwrap();
+
+        // Keep [0..50), drop [50..100), keep [100..150), drop [150..200), keep [200..250).
+        for (start, end) in [(0usize, 50usize), (100, 150), (200, 250)] {
+            rx.ingest_file_data(&FileDataPdu {
+                offset: start as u32,
+                data: &file_data[start..end],
+            })
+            .unwrap();
+        }
+        let _ = rx
+            .ingest_eof(&EofPdu {
+                condition_code: 0,
+                checksum,
+                file_size: file_data.len() as u32,
+            })
+            .unwrap();
+        assert_eq!(rx.phase(), CfdpClass2Phase::AwaitingNakRetransmit);
+
+        let mut gaps = [(0u32, 0u32); 8];
+        let count = rx.collect_missing_segments(&mut gaps);
+        assert_eq!(count, 2);
+        assert_eq!(gaps[0], (50, 100));
+        assert_eq!(gaps[1], (150, 200));
+
+        let mut wire = [0u8; 128];
+        for &(gs, ge) in &gaps[..count] {
+            let (n, next) =
+                CfdpClass2Sender::retransmit_gap(&file_data, gs, ge, 64, &hdr, &mut wire).unwrap();
+            assert_eq!(next, ge);
+            let (h, off) = CfdpHeader::parse(&wire[..n]).unwrap();
+            let fd = FileDataPdu::parse(&wire[off..off + usize::from(h.data_field_len)]).unwrap();
+            rx.ingest_file_data(&fd).unwrap();
+        }
+
+        let fin = rx
+            .try_complete()
+            .unwrap()
+            .expect("complete after multi-gap");
+        let mut tx = CfdpClass2Sender::new();
+        let ack_fin = tx.ingest_finished(&fin).unwrap();
+        rx.ingest_finished_ack(&ack_fin).unwrap();
+        assert!(rx.is_complete());
+        assert_eq!(rx.file_bytes(), &file_data[..]);
+    }
+
+    #[test]
+    fn class2_coalesces_duplicate_adjacent_and_overlapping_segments() {
+        let data = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let checksum = cfdp_checksum(0, data);
+        let mut rx = CfdpClass2Receiver::<64, 4>::new();
+        rx.ingest_metadata(&MetadataPdu {
+            closure_requested: false,
+            checksum_type: 0,
+            file_size: data.len() as u32,
+            source_filename: b"s",
+            destination_filename: b"d",
+        })
+        .unwrap();
+
+        // Insert out-of-order, adjacent, duplicate, and spanning overlapping chunks.
+        let ranges = [
+            (20usize, 30usize),
+            (0, 10),
+            (10, 15), // adjacent to [0, 10) -> [0, 15)
+            (5, 12),  // duplicate subset inside [0, 15)
+            (30, 36), // adjacent to [20, 30) -> [20, 36)
+            (12, 24), // bridges [0, 15) and [20, 36) -> single [0, 36)
+            (0, 36),  // full duplicate
+        ];
+        for (start, end) in ranges {
+            rx.ingest_file_data(&FileDataPdu {
+                offset: start as u32,
+                data: &data[start..end],
+            })
+            .unwrap();
+        }
+        assert_eq!(rx.segment_count(), 1);
+
+        let mut gaps = [(0u32, 0u32); 4];
+        assert_eq!(rx.collect_missing_segments(&mut gaps), 0);
+
+        let _ = rx
+            .ingest_eof(&EofPdu {
+                condition_code: 0,
+                checksum,
+                file_size: data.len() as u32,
+            })
+            .unwrap();
+        let fin = rx.try_complete().unwrap().expect("complete");
+        assert_eq!(fin.condition_code, CfdpConditionCode::NoError as u8);
+        assert_eq!(rx.file_bytes(), &data[..]);
+
+        // Also test segment table capacity error cleanly without panic.
+        let mut tiny = CfdpClass2Receiver::<64, 2>::new();
+        tiny.ingest_metadata(&MetadataPdu {
+            closure_requested: false,
+            checksum_type: 0,
+            file_size: 20,
+            source_filename: b"s",
+            destination_filename: b"d",
+        })
+        .unwrap();
+        tiny.ingest_file_data(&FileDataPdu {
+            offset: 0,
+            data: &data[0..2],
+        })
+        .unwrap();
+        tiny.ingest_file_data(&FileDataPdu {
+            offset: 10,
+            data: &data[10..12],
+        })
+        .unwrap();
+        assert_eq!(
+            tiny.ingest_file_data(&FileDataPdu {
+                offset: 5,
+                data: &data[5..7],
+            }),
+            Err(CfdpError::InvalidSegmentCount { count: 3 })
+        );
+    }
+
+    #[test]
+    fn class2_corrupted_retransmission_fails_checksum() {
+        let data = b"CCSDS-CFDP-CLASS-2-INTEGRITY-CHECK";
+        let expected_checksum = cfdp_checksum(0, data);
+
+        let mut rx = CfdpClass2Receiver::<64, 8>::new();
+        rx.ingest_metadata(&MetadataPdu {
+            closure_requested: false,
+            checksum_type: 0,
+            file_size: data.len() as u32,
+            source_filename: b"src",
+            destination_filename: b"dst",
+        })
+        .unwrap();
+        rx.ingest_file_data(&FileDataPdu {
+            offset: 0,
+            data: &data[..16],
+        })
+        .unwrap();
+        let _ = rx
+            .ingest_eof(&EofPdu {
+                condition_code: 0,
+                checksum: expected_checksum,
+                file_size: data.len() as u32,
+            })
+            .unwrap();
+        assert_eq!(rx.phase(), CfdpClass2Phase::AwaitingNakRetransmit);
+
+        // Retransmit the tail with a single bit flip.
+        let mut corrupted = *data;
+        corrupted[24] ^= 0x04;
+        rx.ingest_file_data(&FileDataPdu {
+            offset: 16,
+            data: &corrupted[16..],
+        })
+        .unwrap();
+
+        let err = rx.try_complete().unwrap_err();
+        assert_eq!(
+            err,
+            CfdpError::ChecksumMismatch {
+                expected: expected_checksum,
+                actual: cfdp_checksum(0, &corrupted),
+            }
+        );
+        assert_eq!(rx.phase(), CfdpClass2Phase::Failed);
+        assert!(!rx.is_complete());
+    }
+
+    #[test]
+    fn class2_rejects_wrong_ack_directives_and_invalid_retransmit_args() {
+        let mut tx = CfdpClass2Sender::new();
+        let wrong_for_eof = AckPdu {
+            directive_code: CfdpDirective::Finished as u8,
+            directive_subtype: 1,
+            condition_code: 0,
+            transaction_status: 2,
+        };
+        assert_eq!(
+            tx.ingest_eof_ack(&wrong_for_eof),
+            Err(CfdpError::InvalidAckDirective {
+                code: CfdpDirective::Finished as u8
+            })
+        );
+
+        let mut rx = CfdpClass2Receiver::<32, 4>::new();
+        let wrong_for_fin = AckPdu {
+            directive_code: CfdpDirective::Eof as u8,
+            directive_subtype: 0,
+            condition_code: 0,
+            transaction_status: 1,
+        };
+        assert_eq!(
+            rx.ingest_finished_ack(&wrong_for_fin),
+            Err(CfdpError::InvalidAckDirective {
+                code: CfdpDirective::Eof as u8
+            })
+        );
+
+        let hdr = class2_header(CfdpDirection::TowardReceiver);
+        let mut out = [0u8; 64];
+        assert_eq!(
+            CfdpClass2Sender::retransmit_gap(b"hello", 0, 5, 0, &hdr, &mut out),
+            Err(CfdpError::InvalidFileSize { size: 0 })
+        );
+        assert_eq!(
+            CfdpClass2Sender::retransmit_gap(b"hello", 3, 2, 4, &hdr, &mut out),
+            Err(CfdpError::OffsetOutOfBounds {
+                offset: 3,
+                len: 0,
+                max: 5
+            })
+        );
+        assert_eq!(
+            CfdpClass2Sender::retransmit_gap(b"hello", 2, 2, 4, &hdr, &mut out),
+            Ok((0, 2))
+        );
     }
 }
