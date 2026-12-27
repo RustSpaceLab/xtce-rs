@@ -41,17 +41,20 @@ use xtce_decode::uslp_frame::{
 use xtce_decode::{DecodeError, Decoder, PacketIter, SpacePacketBytes};
 use xtce_model::{AlarmLevel, TypeKind, XtceDb};
 use xtce_pus::coding::{
-    CADU_RS255_LEN, CodingError, RS_K, RS_N, decode_cadu_rs255_223, encode_cadu_rs255_223,
+    CADU_ASM, CADU_RS255_I5_LEN, CADU_RS255_LEN, CodingError, RS_I5_MSG_LEN, RS_K,
+    RS_MAX_INTERLEAVE, RS_N, decode_cadu_interleaved, decode_cadu_rs255_223,
+    encode_cadu_interleaved, encode_cadu_rs255_223,
 };
 use xtce_pus::cop1::{Cop1Error, Farm1Decision, Farm1State, Fop1Action, Fop1State};
 use xtce_pus::{
-    AckFlags, BCH_CODEBLOCK_LEN, BCH_DATA_LEN, CFDP_VERSION, CLTU_START_SEQ, CLTU_TAIL_SEQ,
-    CfdpConditionCode, CfdpDirection, CfdpError, CfdpHeader, CfdpMode, CfdpPduType, CfdpReceiver,
-    Clcw, CucTimestamp, EofPdu, FileDataPdu, MAX_HIL_FRAME_LEN, MAX_TC_FRAME_LEN, MetadataPdu,
-    ObcHousekeeping, PusHeader, PusPacket, PusResponder, SDLS_IV_SALT_LEN, SDLS_KEY_LEN,
-    SDLS_OVERHEAD_LEN, SDLS_TAG_LEN, SdlsError, SdlsSecurityAssociation, SdlsServiceType,
-    TcFrameHeader, TcParams, TmParams, build_auth_trailer, cfdp_checksum, crc16_ccitt, decode_cltu,
-    encode_cltu, encode_tc, encode_tc_frame, encode_tm, verify_crc16_ccitt,
+    AckFlags, AckPdu, BCH_CODEBLOCK_LEN, BCH_DATA_LEN, CFDP_VERSION, CLTU_START_SEQ, CLTU_TAIL_SEQ,
+    CfdpClass2Receiver, CfdpClass2Sender, CfdpConditionCode, CfdpDirection, CfdpError, CfdpHeader,
+    CfdpMode, CfdpPduType, CfdpReceiver, Clcw, CucTimestamp, EofPdu, FileDataPdu, FinishedPdu,
+    MAX_HIL_FRAME_LEN, MAX_TC_FRAME_LEN, MetadataPdu, NakPdu, ObcHousekeeping, PusHeader,
+    PusPacket, PusResponder, SDLS_IV_SALT_LEN, SDLS_KEY_LEN, SDLS_OVERHEAD_LEN, SDLS_TAG_LEN,
+    SdlsError, SdlsSecurityAssociation, SdlsServiceType, TcFrameHeader, TcParams, TmParams,
+    build_auth_trailer, cfdp_checksum, crc16_ccitt, decode_cltu, encode_cltu, encode_tc,
+    encode_tc_frame, encode_tm, verify_crc16_ccitt,
 };
 
 thread_local! {
@@ -3021,6 +3024,404 @@ pub fn simulate_cadu_rs255_223_to_json(byte_errors: u32) -> Result<String, Strin
     Ok(out)
 }
 
+/// Runs a deterministic end-to-end CCSDS 727.0-B-5 CFDP Class 2 (acknowledged) file transfer
+/// simulation in memory using [`CfdpClass2Receiver`] and [`CfdpClass2Sender`], writing the JSON
+/// report into the result buffer.
+///
+/// Streams a deterministic payload as `MetadataPdu -> FileDataPdu chunks -> EofPdu`. When
+/// `drop_chunk_idx >= 0` matches a 0-based chunk index on the first pass, that chunk is dropped
+/// to exercise `ACK(EOF)`, `NAK` gap detection, targeted retransmission via
+/// [`CfdpClass2Sender::retransmit_gap`], modular 32-bit checksum verification, `FinishedPdu`,
+/// and `ACK(Finished)` closure.
+///
+/// Returns `0` on success, or `1` with a JSON error payload for invalid arguments or protocol
+/// errors.
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_simulate_cfdp_class2(
+    file_size: usize,
+    chunk_size: usize,
+    drop_chunk_idx: i32,
+) -> i32 {
+    match simulate_cfdp_class2_to_json(file_size, chunk_size, drop_chunk_idx) {
+        Ok(json) => {
+            store_result(json.into_bytes());
+            0
+        }
+        Err(err) => store_json_error(&err),
+    }
+}
+
+/// Pure-Rust helper backing [`wasm_simulate_cfdp_class2`].
+///
+/// # Errors
+///
+/// Returns an error string when `file_size == 0`, `file_size > 4096`, `chunk_size == 0`, or any
+/// Class 2 PDU or state-machine transition fails unexpectedly.
+pub fn simulate_cfdp_class2_to_json(
+    file_size: usize,
+    chunk_size: usize,
+    drop_chunk_idx: i32,
+) -> Result<String, String> {
+    const MAX_CFDP2_SEGMENTS: usize = 32;
+
+    if file_size == 0 || file_size > MAX_CFDP_DEMO_BYTES {
+        return Err(format!(
+            "file_size must be in 1..={MAX_CFDP_DEMO_BYTES}, got {file_size}"
+        ));
+    }
+    if chunk_size == 0 {
+        return Err("chunk_size must be greater than 0".to_owned());
+    }
+    let effective_chunk = chunk_size.min(file_size);
+
+    let mut payload = [0u8; MAX_CFDP_DEMO_BYTES];
+    fill_deterministic_bytes(&mut payload[..file_size], 0x5049_4153_544D_2026);
+    let expected_checksum = cfdp_checksum(0, &payload[..file_size]);
+
+    let rx_dir_hdr = CfdpHeader {
+        version: CFDP_VERSION,
+        pdu_type: CfdpPduType::FileDirective,
+        direction: CfdpDirection::TowardReceiver,
+        mode: CfdpMode::Acknowledged,
+        crc_flag: false,
+        large_file_flag: false,
+        data_field_len: 0,
+        segmentation_control: false,
+        entity_id_len: 2,
+        seq_num_len: 2,
+        source_entity_id: 0x0101,
+        transaction_seq_num: 2,
+        destination_entity_id: 0x0202,
+    };
+    let tx_dir_hdr = CfdpHeader {
+        direction: CfdpDirection::TowardSender,
+        ..rx_dir_hdr
+    };
+    let fd_hdr = CfdpHeader {
+        pdu_type: CfdpPduType::FileData,
+        ..rx_dir_hdr
+    };
+
+    let mut pdu_buf = [0u8; MAX_CFDP_DEMO_BYTES + 64];
+    let mut receiver: CfdpClass2Receiver<MAX_CFDP_DEMO_BYTES, MAX_CFDP2_SEGMENTS> =
+        CfdpClass2Receiver::new();
+    let mut sender = CfdpClass2Sender::new();
+    let mut events = String::with_capacity(640);
+    events.push('[');
+    let mut first_event = true;
+
+    // 1. Metadata PDU
+    let meta = MetadataPdu {
+        closure_requested: false,
+        checksum_type: 0,
+        file_size: file_size as u32,
+        source_filename: b"eo_tile.bin",
+        destination_filename: b"/gs/eo_tile.bin",
+    };
+    let meta_len = meta
+        .encode_pdu(&rx_dir_hdr, &mut pdu_buf)
+        .map_err(cfdp_err_to_string)?;
+    let (_, meta_hdr_len) = CfdpHeader::parse(&pdu_buf[..meta_len]).map_err(cfdp_err_to_string)?;
+    let rx_meta =
+        MetadataPdu::parse(&pdu_buf[meta_hdr_len..meta_len]).map_err(cfdp_err_to_string)?;
+    receiver
+        .ingest_metadata(&rx_meta)
+        .map_err(cfdp_err_to_string)?;
+    push_json_event(
+        &mut events,
+        &mut first_event,
+        format_args!("TX Metadata size={file_size} chunk={effective_chunk}"),
+    );
+
+    // 2. First-pass FileData PDUs (optionally dropping one chunk)
+    let drop_target = usize::try_from(drop_chunk_idx).ok();
+    let mut dropped_chunk: i32 = -1;
+    let mut chunk_idx = 0usize;
+    let mut offset = 0usize;
+    while offset < file_size {
+        let end = (offset + effective_chunk).min(file_size);
+        if drop_target == Some(chunk_idx) {
+            dropped_chunk = chunk_idx as i32;
+            push_json_event(
+                &mut events,
+                &mut first_event,
+                format_args!("TX FileData #{chunk_idx} [{offset}..{end}) -> DROPPED"),
+            );
+        } else {
+            let chunk = &payload[offset..end];
+            transfer_cfdp2_chunk(offset, chunk, &fd_hdr, &mut pdu_buf, &mut receiver)?;
+            push_json_event(
+                &mut events,
+                &mut first_event,
+                format_args!(
+                    "TX FileData #{chunk_idx} [{offset}..{end}) ({} bytes)",
+                    chunk.len()
+                ),
+            );
+        }
+        offset = end;
+        chunk_idx = chunk_idx.saturating_add(1);
+    }
+
+    // 3. EOF PDU -> ACK(EOF)
+    let eof = EofPdu {
+        condition_code: CfdpConditionCode::NoError as u8,
+        checksum: expected_checksum,
+        file_size: file_size as u32,
+    };
+    let eof_len = eof
+        .encode_pdu(&rx_dir_hdr, &mut pdu_buf)
+        .map_err(cfdp_err_to_string)?;
+    let (_, eof_hdr_len) = CfdpHeader::parse(&pdu_buf[..eof_len]).map_err(cfdp_err_to_string)?;
+    let rx_eof = EofPdu::parse(&pdu_buf[eof_hdr_len..eof_len]).map_err(cfdp_err_to_string)?;
+    let ack_eof = receiver.ingest_eof(&rx_eof).map_err(cfdp_err_to_string)?;
+    let ack_eof_len = ack_eof
+        .encode_pdu(&tx_dir_hdr, &mut pdu_buf)
+        .map_err(cfdp_err_to_string)?;
+    let (_, ack_eof_hdr_len) =
+        CfdpHeader::parse(&pdu_buf[..ack_eof_len]).map_err(cfdp_err_to_string)?;
+    let rx_ack_eof =
+        AckPdu::parse(&pdu_buf[ack_eof_hdr_len..ack_eof_len]).map_err(cfdp_err_to_string)?;
+    sender
+        .ingest_eof_ack(&rx_ack_eof)
+        .map_err(cfdp_err_to_string)?;
+    push_json_event(
+        &mut events,
+        &mut first_event,
+        format_args!("TX EOF checksum={expected_checksum:08x} -> RX ACK(EOF)"),
+    );
+
+    // 4. NAK missing-segment collection & targeted retransmission
+    let mut missing = [(0u32, 0u32); MAX_CFDP2_SEGMENTS];
+    let nak_gaps = receiver.collect_missing_segments(&mut missing);
+    let mut retransmitted_bytes = 0usize;
+    if nak_gaps > 0 {
+        let mut nak_buf =
+            [0u8; NakPdu::MIN_DATA_FIELD_LEN + MAX_CFDP2_SEGMENTS * NakPdu::SEGMENT_ENTRY_LEN];
+        let nak_data_len =
+            NakPdu::encode_with_segments(0, file_size as u32, &missing[..nak_gaps], &mut nak_buf)
+                .map_err(cfdp_err_to_string)?;
+        let rx_nak = NakPdu::parse(&nak_buf[..nak_data_len]).map_err(cfdp_err_to_string)?;
+        let seg_count = rx_nak.segment_count();
+        push_json_event(
+            &mut events,
+            &mut first_event,
+            format_args!("RX NAK requesting {seg_count} gap(s)"),
+        );
+        for gap_idx in 0..seg_count {
+            if let Some((gap_start, gap_end)) = rx_nak.segment(gap_idx) {
+                retransmitted_bytes = retransmitted_bytes.saturating_add(retransmit_cfdp2_gap(
+                    &payload[..file_size],
+                    gap_start,
+                    gap_end,
+                    effective_chunk,
+                    &fd_hdr,
+                    &mut pdu_buf,
+                    &mut receiver,
+                    &mut events,
+                    &mut first_event,
+                )?);
+            }
+        }
+    }
+
+    // 5. Checksum verification -> Finished PDU -> ACK(Finished)
+    let finished = receiver
+        .try_complete()
+        .map_err(cfdp_err_to_string)?
+        .ok_or_else(|| String::from("CFDP Class 2 receiver still incomplete after NAK recovery"))?;
+    let actual_checksum = cfdp_checksum(0, receiver.file_bytes());
+    let fin_len = finished
+        .encode_pdu(&tx_dir_hdr, &mut pdu_buf)
+        .map_err(cfdp_err_to_string)?;
+    let (_, fin_hdr_len) = CfdpHeader::parse(&pdu_buf[..fin_len]).map_err(cfdp_err_to_string)?;
+    let rx_fin = FinishedPdu::parse(&pdu_buf[fin_hdr_len..fin_len]).map_err(cfdp_err_to_string)?;
+    let ack_fin = sender
+        .ingest_finished(&rx_fin)
+        .map_err(cfdp_err_to_string)?;
+    let ack_fin_len = ack_fin
+        .encode_pdu(&rx_dir_hdr, &mut pdu_buf)
+        .map_err(cfdp_err_to_string)?;
+    let (_, ack_fin_hdr_len) =
+        CfdpHeader::parse(&pdu_buf[..ack_fin_len]).map_err(cfdp_err_to_string)?;
+    let rx_ack_fin =
+        AckPdu::parse(&pdu_buf[ack_fin_hdr_len..ack_fin_len]).map_err(cfdp_err_to_string)?;
+    receiver
+        .ingest_finished_ack(&rx_ack_fin)
+        .map_err(cfdp_err_to_string)?;
+    if !receiver.is_complete() || !sender.is_complete() {
+        return Err(String::from(
+            "CFDP Class 2 transaction did not reach complete state",
+        ));
+    }
+    push_json_event(
+        &mut events,
+        &mut first_event,
+        format_args!(
+            "RX Finished (checksum={actual_checksum:08x}) -> TX ACK(Finished) -> COMPLETE_ACKED"
+        ),
+    );
+    events.push(']');
+
+    let mut out = String::with_capacity(events.len() + 224);
+    let _ = write!(
+        out,
+        "{{\"ok\":true,\"file_size\":{file_size},\"chunk_size\":{effective_chunk},\"dropped_chunk\":{dropped_chunk},\"nak_gaps\":{nak_gaps},\"retransmitted_bytes\":{retransmitted_bytes},\"checksum_hex\":\"{actual_checksum:08x}\",\"status\":\"COMPLETE_ACKED\",\"events\":{events}}}"
+    );
+    Ok(out)
+}
+
+fn cfdp_err_to_string(err: CfdpError) -> String {
+    err.to_string()
+}
+
+fn fill_deterministic_bytes(buf: &mut [u8], seed: u64) {
+    let mut state = seed;
+    for byte in buf {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        *byte = (state >> 32) as u8;
+    }
+}
+
+fn push_json_event(events: &mut String, first: &mut bool, args: std::fmt::Arguments<'_>) {
+    if !*first {
+        events.push(',');
+    }
+    *first = false;
+    events.push('"');
+    let _ = write!(JsonEscapingWriter(events), "{args}");
+    events.push('"');
+}
+
+fn transfer_cfdp2_chunk<const MAX_FILE_BYTES: usize, const MAX_SEGMENTS: usize>(
+    offset: usize,
+    slice: &[u8],
+    fd_header: &CfdpHeader,
+    pdu_buf: &mut [u8],
+    receiver: &mut CfdpClass2Receiver<MAX_FILE_BYTES, MAX_SEGMENTS>,
+) -> Result<(), String> {
+    let fd = FileDataPdu {
+        offset: offset as u32,
+        data: slice,
+    };
+    let fd_len = fd
+        .encode_pdu(fd_header, pdu_buf)
+        .map_err(cfdp_err_to_string)?;
+    let (_, fd_hdr_len) = CfdpHeader::parse(&pdu_buf[..fd_len]).map_err(cfdp_err_to_string)?;
+    let rx_fd = FileDataPdu::parse(&pdu_buf[fd_hdr_len..fd_len]).map_err(cfdp_err_to_string)?;
+    receiver
+        .ingest_file_data(&rx_fd)
+        .map_err(cfdp_err_to_string)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn retransmit_cfdp2_gap<const MAX_FILE_BYTES: usize, const MAX_SEGMENTS: usize>(
+    payload: &[u8],
+    gap_start: u32,
+    gap_end: u32,
+    max_chunk: usize,
+    fd_header: &CfdpHeader,
+    pdu_buf: &mut [u8],
+    receiver: &mut CfdpClass2Receiver<MAX_FILE_BYTES, MAX_SEGMENTS>,
+    events: &mut String,
+    first_event: &mut bool,
+) -> Result<usize, String> {
+    let mut cursor = gap_start;
+    let mut sent_bytes = 0usize;
+    while cursor < gap_end {
+        let (wire_len, next_offset) = CfdpClass2Sender::retransmit_gap(
+            payload, cursor, gap_end, max_chunk, fd_header, pdu_buf,
+        )
+        .map_err(cfdp_err_to_string)?;
+        if wire_len == 0 {
+            break;
+        }
+        let (_, hdr_len) = CfdpHeader::parse(&pdu_buf[..wire_len]).map_err(cfdp_err_to_string)?;
+        let rx_fd = FileDataPdu::parse(&pdu_buf[hdr_len..wire_len]).map_err(cfdp_err_to_string)?;
+        let chunk_len = rx_fd.data.len();
+        receiver
+            .ingest_file_data(&rx_fd)
+            .map_err(cfdp_err_to_string)?;
+        sent_bytes = sent_bytes.saturating_add(chunk_len);
+        push_json_event(
+            events,
+            first_event,
+            format_args!("RETX FileData [{cursor}..{next_offset}) ({chunk_len} bytes)"),
+        );
+        cursor = next_offset;
+    }
+    Ok(sent_bytes)
+}
+
+/// Runs a deterministic CCSDS 131.0-B-5 `I = 5` interleaved Reed-Solomon RS(255,223) CADU
+/// burst-error correction simulation in memory and writes the JSON result into the result buffer.
+///
+/// Packs a deterministic 1,115-byte payload (`RS_I5_MSG_LEN`) into a 1,279-byte `I = 5` CADU,
+/// flips `burst_bytes.min(128)` consecutive bytes starting at offset `40` inside the randomized
+/// codeblock (`cadu[4 + 40 ..]`), and runs [`decode_cadu_interleaved`].
+///
+/// Both `"CORRECTED_OK"` (0..=80 consecutive burst bytes) and `"UNCORRECTABLE"` (81..=128
+/// consecutive burst bytes) are valid simulation outcomes and return `0`; `1` is returned only
+/// on unexpected internal errors.
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_simulate_cadu_interleaved_i5(burst_bytes: u32) -> i32 {
+    match simulate_cadu_interleaved_i5_to_json(burst_bytes) {
+        Ok(json) => {
+            store_result(json.into_bytes());
+            0
+        }
+        Err(err) => store_json_error(&err),
+    }
+}
+
+/// Pure-Rust helper backing [`wasm_simulate_cadu_interleaved_i5`].
+///
+/// # Errors
+///
+/// Returns an error string if encoding fails or decoding fails with an unexpected error other
+/// than [`CodingError::Uncorrectable`].
+pub fn simulate_cadu_interleaved_i5_to_json(burst_bytes: u32) -> Result<String, String> {
+    const MAX_DEMO_BURST_BYTES: u32 = 128;
+    const BURST_OFFSET: usize = 40;
+
+    let mut payload = [0u8; RS_I5_MSG_LEN];
+    fill_deterministic_bytes(&mut payload, 0x4341_4455_4935_2026);
+
+    let mut cadu = [0u8; CADU_RS255_I5_LEN];
+    encode_cadu_interleaved(RS_MAX_INTERLEAVE, &payload, &mut cadu).map_err(|e| e.to_string())?;
+
+    let injected_burst = burst_bytes.min(MAX_DEMO_BURST_BYTES);
+    let start = CADU_ASM.len() + BURST_OFFSET;
+    let end = start + injected_burst as usize;
+    if let Some(burst_slice) = cadu.get_mut(start..end) {
+        for byte in burst_slice.iter_mut() {
+            *byte ^= 0xA5;
+        }
+    }
+
+    let mut recovered_payload = [0u8; RS_I5_MSG_LEN];
+    let (recovered, corrected_symbols, payload_exact_match, status) =
+        match decode_cadu_interleaved(RS_MAX_INTERLEAVE, &cadu, &mut recovered_payload) {
+            Ok(corrected) => (
+                true,
+                corrected,
+                recovered_payload == payload,
+                "CORRECTED_OK",
+            ),
+            Err(CodingError::Uncorrectable { .. }) => (false, 0, false, "UNCORRECTABLE"),
+            Err(err) => return Err(err.to_string()),
+        };
+
+    let mut out = String::with_capacity(224);
+    let _ = write!(
+        out,
+        "{{\"ok\":true,\"interleave\":{RS_MAX_INTERLEAVE},\"cadu_len\":{CADU_RS255_I5_LEN},\"payload_len\":{RS_I5_MSG_LEN},\"burst_bytes\":{injected_burst},\"corrected_symbols\":{corrected_symbols},\"recovered\":{recovered},\"payload_exact_match\":{payload_exact_match},\"status\":\"{status}\"}}"
+    );
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4133,5 +4534,134 @@ mod tests {
             wasm_decode_uslp_frames(std::ptr::null(), 0, std::ptr::null(), 0, 2, 1, -1, -1, 0)
         };
         assert_eq!(rc_err, 1);
+    }
+
+    #[test]
+    fn simulate_cfdp_class2_nominal_and_dropped_chunk_nak_recovery() {
+        let nominal = simulate_cfdp_class2_to_json(1024, 250, -1).expect("nominal CFDP Class 2");
+        assert!(nominal.contains("\"ok\":true"), "got: {nominal}");
+        assert!(nominal.contains("\"file_size\":1024"), "got: {nominal}");
+        assert!(nominal.contains("\"chunk_size\":250"), "got: {nominal}");
+        assert!(nominal.contains("\"dropped_chunk\":-1"), "got: {nominal}");
+        assert!(nominal.contains("\"nak_gaps\":0"), "got: {nominal}");
+        assert!(
+            nominal.contains("\"retransmitted_bytes\":0"),
+            "got: {nominal}"
+        );
+        assert!(
+            nominal.contains("\"status\":\"COMPLETE_ACKED\""),
+            "got: {nominal}"
+        );
+        assert!(nominal.contains("\"events\":["), "got: {nominal}");
+
+        let dropped = simulate_cfdp_class2_to_json(1024, 250, 2).expect("dropped-chunk Class 2");
+        assert!(dropped.contains("\"ok\":true"), "got: {dropped}");
+        assert!(dropped.contains("\"dropped_chunk\":2"), "got: {dropped}");
+        assert!(dropped.contains("\"nak_gaps\":1"), "got: {dropped}");
+        assert!(
+            dropped.contains("\"retransmitted_bytes\":250"),
+            "got: {dropped}"
+        );
+        assert!(
+            dropped.contains("\"status\":\"COMPLETE_ACKED\""),
+            "got: {dropped}"
+        );
+        assert!(
+            dropped.contains("RX NAK requesting 1 gap(s)"),
+            "got: {dropped}"
+        );
+        assert!(
+            dropped.contains("RETX FileData [500..750)"),
+            "got: {dropped}"
+        );
+
+        // Invalid sizes and chunk size errors.
+        assert!(simulate_cfdp_class2_to_json(0, 128, -1).is_err());
+        assert!(simulate_cfdp_class2_to_json(4097, 128, -1).is_err());
+        assert!(simulate_cfdp_class2_to_json(256, 0, -1).is_err());
+
+        // C-ABI export `wasm_simulate_cfdp_class2`.
+        assert_eq!(wasm_simulate_cfdp_class2(1024, 250, 2), 0);
+        // SAFETY: `wasm_result_ptr` / `wasm_result_len` point to the thread-local result buffer.
+        let abi_ok = unsafe {
+            std::str::from_utf8(std::slice::from_raw_parts(
+                wasm_result_ptr(),
+                wasm_result_len(),
+            ))
+            .expect("valid UTF-8 JSON")
+        };
+        assert!(abi_ok.contains("\"nak_gaps\":1"), "got: {abi_ok}");
+        assert!(
+            abi_ok.contains("\"status\":\"COMPLETE_ACKED\""),
+            "got: {abi_ok}"
+        );
+
+        assert_eq!(wasm_simulate_cfdp_class2(0, 250, -1), 1);
+    }
+
+    #[test]
+    fn simulate_cadu_interleaved_i5_recovers_80_and_rejects_81_byte_burst() {
+        for (burst, expected_burst, expected_corrected) in [
+            (0u32, "\"burst_bytes\":0", "\"corrected_symbols\":0"),
+            (80, "\"burst_bytes\":80", "\"corrected_symbols\":80"),
+        ] {
+            let json =
+                simulate_cadu_interleaved_i5_to_json(burst).expect("CADU I=5 burst simulation");
+            assert!(json.contains("\"ok\":true"), "got: {json}");
+            assert!(json.contains("\"interleave\":5"), "got: {json}");
+            assert!(json.contains("\"cadu_len\":1279"), "got: {json}");
+            assert!(json.contains("\"payload_len\":1115"), "got: {json}");
+            assert!(json.contains(expected_burst), "got: {json}");
+            assert!(json.contains(expected_corrected), "got: {json}");
+            assert!(json.contains("\"recovered\":true"), "got: {json}");
+            assert!(json.contains("\"payload_exact_match\":true"), "got: {json}");
+            assert!(json.contains("\"status\":\"CORRECTED_OK\""), "got: {json}");
+        }
+
+        let rejected =
+            simulate_cadu_interleaved_i5_to_json(81).expect("81-byte burst CADU I=5 simulation");
+        assert!(rejected.contains("\"burst_bytes\":81"), "got: {rejected}");
+        assert!(
+            rejected.contains("\"corrected_symbols\":0"),
+            "got: {rejected}"
+        );
+        assert!(rejected.contains("\"recovered\":false"), "got: {rejected}");
+        assert!(
+            rejected.contains("\"payload_exact_match\":false"),
+            "got: {rejected}"
+        );
+        assert!(
+            rejected.contains("\"status\":\"UNCORRECTABLE\""),
+            "got: {rejected}"
+        );
+
+        // C-ABI export `wasm_simulate_cadu_interleaved_i5`.
+        assert_eq!(wasm_simulate_cadu_interleaved_i5(80), 0);
+        // SAFETY: `wasm_result_ptr` / `wasm_result_len` point to the thread-local result buffer.
+        let abi_ok = unsafe {
+            std::str::from_utf8(std::slice::from_raw_parts(
+                wasm_result_ptr(),
+                wasm_result_len(),
+            ))
+            .expect("valid UTF-8 JSON")
+        };
+        assert!(
+            abi_ok.contains("\"status\":\"CORRECTED_OK\""),
+            "got: {abi_ok}"
+        );
+
+        assert_eq!(wasm_simulate_cadu_interleaved_i5(81), 0);
+        // SAFETY: `wasm_result_ptr` / `wasm_result_len` point to the thread-local result buffer.
+        let abi_bad = unsafe {
+            std::str::from_utf8(std::slice::from_raw_parts(
+                wasm_result_ptr(),
+                wasm_result_len(),
+            ))
+            .expect("valid UTF-8 JSON")
+        };
+        assert!(
+            abi_bad.contains("\"status\":\"UNCORRECTABLE\""),
+            "got: {abi_bad}"
+        );
     }
 }
