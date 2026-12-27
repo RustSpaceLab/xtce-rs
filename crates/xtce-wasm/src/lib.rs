@@ -4601,9 +4601,9 @@ mod tests {
 
     #[test]
     fn simulate_cadu_interleaved_i5_recovers_80_and_rejects_81_byte_burst() {
-        for (burst, expected_corrected) in [
-            (0u32, "\"corrected_symbols\":0"),
-            (80, "\"corrected_symbols\":80"),
+        for (burst, expected_burst, expected_corrected) in [
+            (0u32, "\"burst_bytes\":0", "\"corrected_symbols\":0"),
+            (80, "\"burst_bytes\":80", "\"corrected_symbols\":80"),
         ] {
             let json =
                 simulate_cadu_interleaved_i5_to_json(burst).expect("CADU I=5 burst simulation");
@@ -4611,10 +4611,7 @@ mod tests {
             assert!(json.contains("\"interleave\":5"), "got: {json}");
             assert!(json.contains("\"cadu_len\":1279"), "got: {json}");
             assert!(json.contains("\"payload_len\":1115"), "got: {json}");
-            assert!(
-                json.contains(&format!("\"burst_bytes\":{burst}")),
-                "got: {json}"
-            );
+            assert!(json.contains(expected_burst), "got: {json}");
             assert!(json.contains(expected_corrected), "got: {json}");
             assert!(json.contains("\"recovered\":true"), "got: {json}");
             assert!(json.contains("\"payload_exact_match\":true"), "got: {json}");
