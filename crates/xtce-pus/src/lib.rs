@@ -50,9 +50,10 @@ pub use cfdp::{
     FinishedPdu, MetadataPdu, NakPdu, cfdp_checksum,
 };
 pub use coding::{
-    CADU_ASM, CADU_RS255_LEN, CodingError, RS_FCR, RS_K, RS_N, RS_PARITY_LEN, RS_T,
-    ccsds_randomize_in_place, decode_cadu_rs255_223, encode_cadu_rs255_223, find_cadu_asm,
-    rs255_223_decode, rs255_223_encode,
+    CADU_ASM, CADU_RS255_I5_LEN, CADU_RS255_LEN, CodingError, RS_FCR, RS_I5_CODEBLOCK_LEN,
+    RS_I5_MSG_LEN, RS_K, RS_MAX_INTERLEAVE, RS_N, RS_PARITY_LEN, RS_T, ccsds_randomize_in_place,
+    decode_cadu_interleaved, decode_cadu_rs255_223, encode_cadu_interleaved, encode_cadu_rs255_223,
+    find_cadu_asm, rs255_223_decode, rs255_223_encode,
 };
 pub use cop1::{Cop1Error, Farm1Decision, Farm1State, Fop1Action, Fop1State};
 pub use crc::{crc16_ccitt, verify_crc16_ccitt};

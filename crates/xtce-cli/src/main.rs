@@ -19,6 +19,7 @@ use std::time::Instant;
 use clap::{Parser, Subcommand};
 use xtce_model::XtceDb;
 
+mod cadu;
 mod cfdp;
 mod compile;
 mod decode;
@@ -413,6 +414,12 @@ enum Command {
         out: Option<PathBuf>,
     },
 
+    /// Encode, decode, and inspect CCSDS 131.0-B-5 interleaved RS(255,223) CADU streams.
+    Cadu {
+        #[command(subcommand)]
+        action: cadu::CaduCommand,
+    },
+
     /// Send, receive, and inspect CCSDS 727.0-B-5 CFDP Class 1 PDU streams.
     Cfdp {
         #[command(subcommand)]
@@ -624,6 +631,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             input: &input,
             out: out.as_deref(),
         }),
+        Command::Cadu { action } => cadu::run(&action),
         Command::Cfdp { action } => cfdp::run(&action),
         Command::Lsp => lsp::run_stdio(),
     }

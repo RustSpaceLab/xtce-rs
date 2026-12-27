@@ -38,6 +38,18 @@ pub const RS_FCR: u8 = 112;
 /// Total length of a CCSDS CADU carrying one RS(255,223) codeword (`4 + 255`).
 pub const CADU_RS255_LEN: usize = CADU_ASM.len() + RS_N;
 
+/// Maximum CCSDS 131.0-B-5 §4.4 Reed-Solomon interleaving depth (`I = 1..=5`).
+pub const RS_MAX_INTERLEAVE: usize = 5;
+
+/// Message length in bytes for an `I=5` interleaved RS(255,223) codeblock (`5 * 223 = 1115`).
+pub const RS_I5_MSG_LEN: usize = RS_MAX_INTERLEAVE * RS_K;
+
+/// Codeblock length in bytes for an `I=5` interleaved RS(255,223) codeblock (`5 * 255 = 1275`).
+pub const RS_I5_CODEBLOCK_LEN: usize = RS_MAX_INTERLEAVE * RS_N;
+
+/// Total length of a CCSDS CADU carrying an `I=5` interleaved RS(255,223) codeblock (`4 + 1275 = 1279`).
+pub const CADU_RS255_I5_LEN: usize = CADU_ASM.len() + RS_I5_CODEBLOCK_LEN;
+
 /// Field reduction polynomial tail for `GF(2^8)`: `x^8 + x^7 + x^2 + x + 1` (`0x187`).
 const GF_POLY_LOW: u8 = 0x87;
 
@@ -66,6 +78,11 @@ pub enum CodingError {
         /// True when one or more syndromes remain non-zero.
         syndromes_nonzero: bool,
     },
+    /// Interleaving depth is outside the supported CCSDS 131.0-B-5 range `1..=5`.
+    InvalidInterleave {
+        /// Interleaving depth supplied by the caller.
+        actual: usize,
+    },
 }
 
 impl fmt::Display for CodingError {
@@ -84,6 +101,12 @@ impl fmt::Display for CodingError {
                 write!(
                     f,
                     "RS(255,223) codeword uncorrectable (syndromes_nonzero={syndromes_nonzero})"
+                )
+            }
+            Self::InvalidInterleave { actual } => {
+                write!(
+                    f,
+                    "invalid RS interleaving depth {actual} (expected 1..={RS_MAX_INTERLEAVE})"
                 )
             }
         }
@@ -571,6 +594,180 @@ pub fn decode_cadu_rs255_223(
     Ok(corrected)
 }
 
+/// Validates that `interleave` is within the supported CCSDS 131.0-B-5 range `1..=5`.
+#[inline]
+const fn validate_interleave(interleave: usize) -> Result<usize, CodingError> {
+    if interleave == 0 || interleave > RS_MAX_INTERLEAVE {
+        Err(CodingError::InvalidInterleave { actual: interleave })
+    } else {
+        Ok(interleave)
+    }
+}
+
+/// Encodes `interleave * 223` payload bytes into a symbol-interleaved CCSDS 131.0-B-5 CADU
+/// of length `4 + interleave * 255` (`interleave` in `1..=5`).
+///
+/// # Layout
+///
+/// * **Input (`msg`)**: chunked by codeword — codeword `cw` (`0..interleave`) takes bytes
+///   `msg[cw * RS_K .. (cw + 1) * RS_K]`.
+/// * **Codeblock**: symbol-interleaved — symbol `sym` (`0..RS_N`) of codeword `cw` is placed
+///   at byte offset `sym * interleave + cw` within the `interleave * RS_N`-byte codeblock.
+///   A contiguous burst error of up to `16 * interleave` bytes (e.g. `80` bytes for `I=5`)
+///   affects at most `16` symbols per codeword and is fully corrected on decode.
+/// * **Output (`out`)**: [`CADU_ASM`] followed by the §10-randomized interleaved codeblock.
+///
+/// For `interleave == 1`, the output is byte-for-byte identical to [`encode_cadu_rs255_223`].
+///
+/// Returns the total number of CADU bytes written (`4 + interleave * RS_N`).
+///
+/// # Errors
+///
+/// * [`CodingError::InvalidInterleave`] if `interleave` is not in `1..=5`.
+/// * [`CodingError::InvalidFrameLength`] if `msg.len() != interleave * RS_K`.
+/// * [`CodingError::BufferTooSmall`] if `out.len() < 4 + interleave * RS_N`.
+pub fn encode_cadu_interleaved(
+    interleave: usize,
+    msg: &[u8],
+    out: &mut [u8],
+) -> Result<usize, CodingError> {
+    let depth = validate_interleave(interleave)?;
+    let expected_msg = depth.saturating_mul(RS_K);
+    let codeblock_len = depth.saturating_mul(RS_N);
+    let total_len = CADU_ASM.len().saturating_add(codeblock_len);
+
+    if msg.len() != expected_msg {
+        return Err(CodingError::InvalidFrameLength {
+            actual: msg.len(),
+            expected: expected_msg,
+        });
+    }
+    if out.len() < total_len {
+        return Err(CodingError::BufferTooSmall {
+            required: total_len,
+            actual: out.len(),
+        });
+    }
+
+    for (dst, &src) in out.iter_mut().zip(CADU_ASM.iter()) {
+        *dst = src;
+    }
+
+    let Some(body) = out.get_mut(CADU_ASM.len()..total_len) else {
+        return Err(CodingError::BufferTooSmall {
+            required: total_len,
+            actual: out.len(),
+        });
+    };
+
+    let mut cw_msg = [0u8; RS_K];
+    let mut cw_out = [0u8; RS_N];
+    for cw in 0..depth {
+        let start = cw.saturating_mul(RS_K);
+        let end = start.saturating_add(RS_K);
+        if let Some(src_slice) = msg.get(start..end) {
+            for (dst, &src) in cw_msg.iter_mut().zip(src_slice.iter()) {
+                *dst = src;
+            }
+        }
+        rs255_223_encode(&cw_msg, &mut cw_out);
+        for (sym, &byte) in cw_out.iter().enumerate() {
+            if let Some(dst) = sym
+                .saturating_mul(depth)
+                .checked_add(cw)
+                .and_then(|idx| body.get_mut(idx))
+            {
+                *dst = byte;
+            }
+        }
+    }
+
+    ccsds_randomize_in_place(body);
+    Ok(total_len)
+}
+
+/// Decodes a symbol-interleaved CCSDS 131.0-B-5 CADU of length `4 + interleave * 255`
+/// (`interleave` in `1..=5`) into `interleave * 223` payload bytes.
+///
+/// Verifies [`CADU_ASM`], derandomizes the `interleave * 255`-byte codeblock, de-interleaves
+/// each RS(255,223) codeword (matching [`encode_cadu_interleaved`]'s layout), repairs up to
+/// `16` symbol errors per codeword, and writes the chunked payload into `out_msg`.
+///
+/// Returns the total number of corrected RS symbol errors across all `interleave` codewords.
+/// On error, the contents of `out_msg` are unspecified.
+///
+/// # Errors
+///
+/// * [`CodingError::InvalidInterleave`] if `interleave` is not in `1..=5`.
+/// * [`CodingError::InvalidFrameLength`] if `cadu.len() != 4 + interleave * RS_N`.
+/// * [`CodingError::BufferTooSmall`] if `out_msg.len() < interleave * RS_K`.
+/// * [`CodingError::MissingSyncMarker`] if the first 4 bytes do not equal [`CADU_ASM`].
+/// * [`CodingError::Uncorrectable`] if any RS(255,223) codeword cannot be corrected.
+pub fn decode_cadu_interleaved(
+    interleave: usize,
+    cadu: &[u8],
+    out_msg: &mut [u8],
+) -> Result<usize, CodingError> {
+    let depth = validate_interleave(interleave)?;
+    let expected_msg = depth.saturating_mul(RS_K);
+    let codeblock_len = depth.saturating_mul(RS_N);
+    let expected_cadu = CADU_ASM.len().saturating_add(codeblock_len);
+
+    if cadu.len() != expected_cadu {
+        return Err(CodingError::InvalidFrameLength {
+            actual: cadu.len(),
+            expected: expected_cadu,
+        });
+    }
+    if out_msg.len() < expected_msg {
+        return Err(CodingError::BufferTooSmall {
+            required: expected_msg,
+            actual: out_msg.len(),
+        });
+    }
+
+    let prefix = cadu.get(..CADU_ASM.len()).unwrap_or(&[]);
+    if prefix != CADU_ASM {
+        return Err(CodingError::MissingSyncMarker);
+    }
+
+    let mut codeblock = [0u8; RS_I5_CODEBLOCK_LEN];
+    let Some(cb_buf) = codeblock.get_mut(..codeblock_len) else {
+        return Err(CodingError::InvalidInterleave { actual: depth });
+    };
+    if let Some(src_body) = cadu.get(CADU_ASM.len()..expected_cadu) {
+        for (dst, &src) in cb_buf.iter_mut().zip(src_body.iter()) {
+            *dst = src;
+        }
+    }
+    ccsds_randomize_in_place(cb_buf);
+
+    let mut codeword = [0u8; RS_N];
+    let mut total_corrected = 0usize;
+    for cw in 0..depth {
+        for (sym, dst) in codeword.iter_mut().enumerate() {
+            *dst = sym
+                .saturating_mul(depth)
+                .checked_add(cw)
+                .and_then(|idx| cb_buf.get(idx))
+                .copied()
+                .unwrap_or(0);
+        }
+        let corrected = rs255_223_decode(&mut codeword)?;
+        total_corrected = total_corrected.saturating_add(corrected);
+
+        let start = cw.saturating_mul(RS_K);
+        let end = start.saturating_add(RS_K);
+        if let Some(dst_slice) = out_msg.get_mut(start..end) {
+            for (dst, &src) in dst_slice.iter_mut().zip(codeword.iter()) {
+                *dst = src;
+            }
+        }
+    }
+
+    Ok(total_corrected)
+}
+
 /// Scans `stream` for the first occurrence of [`CADU_ASM`] (`0x1ACFFC1D`) within a Hamming
 /// distance of at most `max_bit_errors` bits.
 ///
@@ -826,6 +1023,153 @@ mod tests {
                 }
             ),
             "RS(255,223) codeword uncorrectable (syndromes_nonzero=true)"
+        );
+        assert_eq!(
+            format!("{}", CodingError::InvalidInterleave { actual: 6 }),
+            "invalid RS interleaving depth 6 (expected 1..=5)"
+        );
+    }
+
+    fn sample_interleaved_message(interleave: usize, seed: u8) -> [u8; RS_I5_MSG_LEN] {
+        let mut msg = [0u8; RS_I5_MSG_LEN];
+        for (i, byte) in msg[..interleave * RS_K].iter_mut().enumerate() {
+            *byte = seed.wrapping_add((i as u8).wrapping_mul(41)) ^ ((i >> 3) as u8);
+        }
+        msg
+    }
+
+    #[test]
+    fn interleaved_cadu_i1_matches_single_cadu_and_round_trips_i1_i2_i5() {
+        for &depth in &[1usize, 2, 5] {
+            let msg_len = depth * RS_K;
+            let cadu_len = CADU_ASM.len() + depth * RS_N;
+            let msg = sample_interleaved_message(depth, 0x2B ^ (depth as u8));
+            let mut cadu = [0u8; CADU_RS255_I5_LEN];
+            let written = encode_cadu_interleaved(depth, &msg[..msg_len], &mut cadu[..cadu_len])
+                .expect("encodes interleaved CADU");
+            assert_eq!(written, cadu_len);
+            assert_eq!(&cadu[..CADU_ASM.len()], &CADU_ASM);
+
+            if depth == 1 {
+                let single_msg: [u8; RS_K] = msg[..RS_K].try_into().unwrap();
+                let mut single_cadu = [0u8; CADU_RS255_LEN];
+                encode_cadu_rs255_223(&single_msg, &mut single_cadu);
+                assert_eq!(&cadu[..CADU_RS255_LEN], &single_cadu);
+            }
+
+            let mut decoded = [0u8; RS_I5_MSG_LEN];
+            let corrected =
+                decode_cadu_interleaved(depth, &cadu[..cadu_len], &mut decoded[..msg_len])
+                    .expect("decodes clean interleaved CADU");
+            assert_eq!(corrected, 0);
+            assert_eq!(&decoded[..msg_len], &msg[..msg_len]);
+        }
+    }
+
+    #[test]
+    fn interleaved_cadu_i5_corrects_80_byte_burst_and_rejects_81_byte_burst() {
+        let msg = sample_interleaved_message(5, 0x91);
+        let mut cadu = [0u8; CADU_RS255_I5_LEN];
+        let written = encode_cadu_interleaved(5, &msg, &mut cadu).expect("encodes I=5 CADU");
+        assert_eq!(written, CADU_RS255_I5_LEN);
+
+        // 80 contiguous corrupted bytes = 640 bits = 16 symbols per codeword (exact capacity).
+        let mut burst80 = cadu;
+        for i in 0..80 {
+            burst80[CADU_ASM.len() + 300 + i] ^= 0xA5u8.wrapping_add(i as u8);
+        }
+        let mut decoded = [0u8; RS_I5_MSG_LEN];
+        assert_eq!(decode_cadu_interleaved(5, &burst80, &mut decoded), Ok(80));
+        assert_eq!(decoded, msg);
+
+        // 80-byte burst crossing an odd symbol alignment (not a multiple of 5).
+        let mut burst80_unaligned = cadu;
+        for i in 0..80 {
+            burst80_unaligned[CADU_ASM.len() + 503 + i] ^= 0xFF;
+        }
+        let mut decoded = [0u8; RS_I5_MSG_LEN];
+        assert_eq!(
+            decode_cadu_interleaved(5, &burst80_unaligned, &mut decoded),
+            Ok(80)
+        );
+        assert_eq!(decoded, msg);
+
+        // 81 contiguous corrupted bytes hits 17 symbols in one codeword -> Uncorrectable.
+        let mut burst81 = cadu;
+        for i in 0..81 {
+            burst81[CADU_ASM.len() + 300 + i] ^= 0x5Cu8.wrapping_add(i as u8);
+        }
+        let mut decoded = [0u8; RS_I5_MSG_LEN];
+        assert_eq!(
+            decode_cadu_interleaved(5, &burst81, &mut decoded),
+            Err(CodingError::Uncorrectable {
+                syndromes_nonzero: true
+            })
+        );
+    }
+
+    #[test]
+    fn interleaved_cadu_rejects_invalid_interleave_lengths_and_asm() {
+        let msg = [0x42u8; RS_I5_MSG_LEN];
+        let mut cadu = [0u8; CADU_RS255_I5_LEN];
+        let mut out_msg = [0u8; RS_I5_MSG_LEN];
+
+        for bad in [0usize, 6, usize::MAX] {
+            assert_eq!(
+                encode_cadu_interleaved(bad, &msg, &mut cadu),
+                Err(CodingError::InvalidInterleave { actual: bad })
+            );
+            assert_eq!(
+                decode_cadu_interleaved(bad, &cadu, &mut out_msg),
+                Err(CodingError::InvalidInterleave { actual: bad })
+            );
+        }
+
+        // Wrong message length.
+        assert_eq!(
+            encode_cadu_interleaved(2, &msg[..RS_K], &mut cadu),
+            Err(CodingError::InvalidFrameLength {
+                actual: RS_K,
+                expected: 2 * RS_K
+            })
+        );
+        // Output buffer too small for encode.
+        assert_eq!(
+            encode_cadu_interleaved(5, &msg, &mut cadu[..CADU_RS255_I5_LEN - 1]),
+            Err(CodingError::BufferTooSmall {
+                required: CADU_RS255_I5_LEN,
+                actual: CADU_RS255_I5_LEN - 1
+            })
+        );
+
+        // Wrong CADU length on decode.
+        assert_eq!(
+            decode_cadu_interleaved(5, &cadu[..CADU_RS255_I5_LEN - 1], &mut out_msg),
+            Err(CodingError::InvalidFrameLength {
+                actual: CADU_RS255_I5_LEN - 1,
+                expected: CADU_RS255_I5_LEN
+            })
+        );
+        // Output buffer too small on decode.
+        assert_eq!(
+            decode_cadu_interleaved(5, &cadu, &mut out_msg[..RS_I5_MSG_LEN - 1]),
+            Err(CodingError::BufferTooSmall {
+                required: RS_I5_MSG_LEN,
+                actual: RS_I5_MSG_LEN - 1
+            })
+        );
+
+        // Missing ASM on decode.
+        encode_cadu_interleaved(2, &msg[..2 * RS_K], &mut cadu[..CADU_ASM.len() + 2 * RS_N])
+            .unwrap();
+        cadu[0] ^= 0x01;
+        assert_eq!(
+            decode_cadu_interleaved(
+                2,
+                &cadu[..CADU_ASM.len() + 2 * RS_N],
+                &mut out_msg[..2 * RS_K]
+            ),
+            Err(CodingError::MissingSyncMarker)
         );
     }
 }
